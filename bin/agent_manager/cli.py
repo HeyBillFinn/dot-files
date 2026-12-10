@@ -1,0 +1,287 @@
+"""Agent Manager commands and per-user LaunchAgent setup."""
+import argparse
+import logging
+import os
+import plistlib
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+from .codex import Codex
+from .engine import CADENCE, Engine
+from .providers import CodeReview, Error, GitHub, binary, pr_key
+from .standalone import Standalone, title_for
+from .store import ROOT, Store
+from .tmux import Tmux
+from .tui import details, poll, ui
+from .workspace import HeadChanged, Workspace
+
+LABEL = "com.stripe.personal.agent-manager"
+DOMAIN = f"gui/{os.getuid()}"
+SCRIPT = Path(__file__).resolve().parent.parent / "agent-manager"
+
+
+def launch_path():
+    return Path.home() / "Library" / "LaunchAgents" / (LABEL + ".plist")
+
+
+def launchctl(*args, check=True):
+    try:
+        result = subprocess.run(["/bin/launchctl", *args], text=True, capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired as exc:
+        raise Error(f"launchctl {args[0]} timed out") from exc
+    if check and result.returncode:
+        raise Error(result.stderr.strip() or f"launchctl exited {result.returncode}")
+    return result
+
+
+def scanner_user(user):
+    if not user.replace("-", "").replace("_", "").isalnum():
+        raise Error("Set --user to your GitHub Enterprise login")
+
+
+def install(store, user, dest):
+    scanner_user(user)
+    binaries()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    paths = [p for p in os.environ.get("PATH", "").split(":") if p.startswith("/")]
+    for directory in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
+        if directory not in paths:
+            paths.append(directory)
+    env = {"PATH": ":".join(paths), "GIT_TERMINAL_PROMPT": "0"}
+    for name in ("TMUX_TMPDIR", "CODEX_HOME"):
+        if os.environ.get(name):
+            env[name] = os.environ[name]
+    plist = {
+        "Label": LABEL, "ProgramArguments": [sys.executable, str(SCRIPT), "--state",
+                                            str(store.home), "--user", user, "serve"],
+        "KeepAlive": True, "ThrottleInterval": 30, "EnvironmentVariables": env,
+        "StandardOutPath": str(store.home / "service.log"),
+        "StandardErrorPath": str(store.home / "service.log"),
+    }
+    with dest.open("xb") as f:
+        plistlib.dump(plist, f)
+    try:
+        launchctl("bootstrap", DOMAIN, str(dest))
+    except (Error, OSError):
+        dest.unlink()
+        raise
+
+
+def ensure_scanner(store, user):
+    dest = launch_path()
+    with store.lock("launch-agent", wait=True):
+        if not dest.exists():
+            install(store, user, dest)
+        else:
+            with dest.open("rb") as f:
+                config = plistlib.load(f)
+            program = config.get("ProgramArguments") if isinstance(config, dict) else None
+            if not isinstance(program, list) or program[2:3] != ["--state"]:
+                raise Error("LaunchAgent configuration has no state directory")
+            if program[3:4] != [str(store.home)]:
+                raise Error("LaunchAgent uses a different state directory")
+            if launchctl("print", f"{DOMAIN}/{LABEL}", check=False).returncode:
+                launchctl("bootstrap", DOMAIN, str(dest))
+    return dest
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="agent-manager")
+    p.add_argument("--state", type=Path, default=ROOT)
+    p.add_argument("--user", default=os.environ.get("USER") or os.environ.get("LOGNAME"))
+    cmds = p.add_subparsers(dest="command")
+    for action in ("serve", "status", "install", "uninstall", "doctor", "sessions"):
+        cmds.add_parser(action)
+    scan = cmds.add_parser("scan")
+    scan.add_argument("queue", choices=(*CADENCE, "all"), default="all", nargs="?")
+    scan.add_argument("--foreground", action="store_true",
+                      help="refresh context with the service stopped, without starting Codex")
+    for action in ("show", "open"):
+        cmds.add_parser(action).add_argument("target", help="session ID, PR URL, or owner/repo#number")
+    cmds.add_parser("_prepare-session").add_argument("session")
+    new = cmds.add_parser("new", help="create a session from a task prompt")
+    new.add_argument("prompt", nargs="?", help="the first task to send to Codex")
+    new.add_argument("--name")
+    mode = new.add_mutually_exclusive_group()
+    mode.add_argument("--repo", type=Path, help="use this local checkout instead of choosing one")
+    mode.add_argument("--scratch", action="store_true", help="use a private directory without a Git worktree")
+    new.add_argument("--no-open", action="store_true", help="create the workspace without opening Codex")
+    rename = cmds.add_parser("rename", help="rename a standalone session")
+    rename.add_argument("session")
+    rename.add_argument("name")
+    cmds.add_parser("edit", help="prepare an editable worktree for a PR conversation").add_argument("pr")
+    cmds.add_parser("pr", help="open the PR attached to the current tmux pane").add_argument("--pane")
+    source = cmds.add_parser("source", help="inspect source at the current GitHub PR head")
+    source.add_argument("pr")
+    source.add_argument("action", choices=("list", "read", "search"))
+    source.add_argument("value", nargs="?", default=".")
+    source.add_argument("--cached", action="store_true", help="use the last synced head without network access")
+    source.add_argument("--start", type=int, default=1)
+    return p
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        return dispatch(args)
+    except KeyboardInterrupt:
+        return 130
+    except (Error, OSError, ValueError) as exc:
+        print(f"agent-manager: {exc}", file=sys.stderr)
+        return 1
+
+
+def binaries():
+    for name in ("git", "gh", "sc-curl", "tmux", "codex"):
+        binary(name)
+
+
+def source(args):
+    key = pr_key(args.pr)
+    workspace = Workspace(args.state.expanduser().absolute())
+    if args.cached:
+        head = workspace.cached_head(key)
+        print(f"Using last synced GitHub head {head}", file=sys.stderr)
+    else:
+        for attempt in range(2):
+            try:
+                pr = GitHub().pr(key)
+            except Error as exc:
+                raise Error(f"Could not check the GitHub PR head (use --cached for offline reads): {exc}") from exc
+            head = pr["head"]
+            if workspace.has(key, head):
+                break
+            try:
+                workspace.cache(Store(workspace.home), key, pr, publish=False)
+                break
+            except HeadChanged:
+                if attempt:
+                    raise
+    print(workspace.source(key, head, args.action, args.value, args.start))
+    return 0
+
+
+def dispatch(args):
+    os.umask(0o077)
+    cmd = args.command
+    if cmd == "doctor":
+        binaries()
+        print("Git, GitHub CLI, sc-curl, tmux, and Codex found")
+        return 0
+    if cmd == "uninstall":
+        dest = launch_path()
+        if dest.exists():
+            launchctl("bootout", DOMAIN, str(dest))
+            dest.unlink()
+        return 0
+    if cmd == "source":
+        return source(args)
+    if cmd == "pr":
+        url = Tmux(args.state).pr_link(args.pane or os.environ.get("TMUX_PANE"))
+        if subprocess.run(["/usr/bin/open", url]).returncode:
+            raise Error("Could not open the PR in your browser")
+        return 0
+
+    store = Store(args.state)
+    workspace = Workspace(store.home)
+    if cmd == "show":
+        if args.target.startswith("session-"):
+            row = store.session(args.target)
+            print(f"{row['title']}\nSession: {row['key']}\nWorkspace: {row['cwd']}\n"
+                  f"Codex thread: {row['thread'] or 'not started'}")
+            return 0
+        row = store.one(pr_key(args.target))
+        if not row:
+            raise Error("PR was not found in the inbox")
+        print(details(store, workspace, row))
+        return 0
+    if cmd == "sessions":
+        closed = store.closed_sessions()
+        for row in store.sessions():
+            if row["key"] not in closed:
+                print(f"{row['key']}\t{row['title']}\t{row['cwd']}")
+        return 0
+    if cmd == "rename":
+        store.rename_session(args.session, title_for(args.name))
+        return 0
+    if cmd == "status":
+        tmux = Tmux(store.home)
+        sessions = tmux.sessions()
+        closed = store.closed_sessions()
+        for queue in CADENCE:
+            rows = [row for row in store.rows(queue) if row["key"] not in closed]
+            warm = sum(tmux.name(row["key"]) in sessions for row in rows)
+            errors = sum(bool(row["chat_error"]) for row in rows)
+            print(f"{queue}: {warm}/{len(rows)} warm, {errors} errors · {poll(store, queue)}")
+        return 0
+    if cmd == "scan" and not args.foreground:
+        for queue in CADENCE if args.queue == "all" else [args.queue]:
+            store.set("scan:" + queue, True)
+        return 0
+
+    user = args.user or ""
+    if cmd in ("serve", "scan"):
+        scanner_user(user)
+    if cmd == "install":
+        print(f"PR scanner enabled: {ensure_scanner(store, user)}")
+        return 0
+    needs_terminal = cmd in (None, "open") or (cmd == "new" and not args.no_open)
+    if needs_terminal and (not sys.stdin.isatty() or not sys.stdout.isatty()):
+        raise Error("Opening the inbox or a Codex chat requires a terminal")
+
+    tmux = Tmux(store.home)
+    if cmd in ("serve", "scan"):
+        providers = GitHub(), CodeReview()
+    else:
+        providers = None, None
+    engine = Engine(store, *providers, Codex(), tmux, user)
+    standalone = Standalone(store, engine.codex, tmux)
+    if cmd == "serve":
+        logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+        signal.signal(signal.SIGTERM, lambda *_: engine.stop.set())
+        signal.signal(signal.SIGINT, lambda *_: engine.stop.set())
+        engine.serve()
+    elif cmd == "scan":
+        with store.lock("service"):
+            ok = True
+            for queue in CADENCE if args.queue == "all" else [args.queue]:
+                scanned = engine.scan(queue)
+                print(f"{queue}: {len(store.rows(queue))} PRs · {poll(store, queue)}")
+                ok = ok and scanned
+            return 0 if ok else 1
+    elif cmd == "open":
+        if args.target.startswith("session-"):
+            standalone.attach(args.target)
+        else:
+            engine.attach(pr_key(args.target))
+    elif cmd == "_prepare-session":
+        standalone.run_queued(args.session)
+    elif cmd == "new":
+        prompt = args.prompt
+        if prompt is None and not (args.name or args.repo or args.scratch or args.no_open):
+            try:
+                prompt = input("What would you like Codex to do? ")
+            except EOFError:
+                return 0
+            if not prompt.strip():
+                return 0
+        key = standalone.create(name=args.name, repo=args.repo, prompt=prompt, scratch=args.scratch)
+        print(key, flush=True)
+        if not args.no_open:
+            standalone.attach(key)
+    elif cmd == "edit":
+        path, running = engine.enable_edit(pr_key(args.pr))
+        print(f"Worktree: {path}")
+        if running:
+            print("Exit the running Codex chat and reopen it to use the worktree.")
+    else:
+        scanner_error = ""
+        if store.home == ROOT:
+            try:
+                ensure_scanner(store, user)
+            except (Error, OSError, ValueError) as exc:
+                scanner_error = str(exc)
+        ui(store, workspace, tmux, engine, standalone, scanner_error=scanner_error)
+    return 0
