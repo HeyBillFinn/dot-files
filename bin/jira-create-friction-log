@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Create Jira bugs from the Jira-facing table in a unified friction log.
+
+Usage:
+    jira-create-friction-log /path/to/unified-friction-log.md
+    jira-create-friction-log /path/to/unified-friction-log.md --execute
+
+The visible table must contain these columns:
+    PQ level | Status | Summary | Description | Source documents |
+    Source authors | Assignee
+
+The command is dry-run by default. With --execute, it prompts once per row,
+creates the approved ticket, and transitions it when the source status maps to
+a Jira workflow state.
+
+Creation uses the same authenticated Jira REST path as jira-triage:
+~/.stripeproxy plus ~/.jira.d/cookies.js. It verifies that the authenticated
+Jira identity is billfinn before creating anything; the authenticated user is
+the actual Jira creator.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import http.client
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+
+PROJECT = "TERMINAL"
+ISSUE_TYPE = "Bug"
+COMPONENT = "team:commercex"
+DEFAULT_ASSIGNEE = "billfinn"
+DEFAULT_ACTOR = "billfinn"
+DEFAULT_EPIC = "TERMINAL-56379"
+DEFAULT_EPIC_FIELD = "customfield_10002"
+JIRA_HOST = "jira.corp.stripe.com"
+UNIX_PROXY = os.path.expanduser("~/.stripeproxy")
+COOKIE_FILE = os.path.expanduser("~/.jira.d/cookies.js")
+
+MARKDOWN_LINK_RE = re.compile(r"\[([^\]]+)\]\((https?://[^)]+)\)")
+
+
+@dataclass(frozen=True)
+class FrictionRow:
+    pq_level: str
+    status: str
+    summary: str
+    description: str
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("markdown_file", type=Path)
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Actually create issues. Without this flag, print the plan only.",
+    )
+    parser.add_argument("--project", default=PROJECT)
+    parser.add_argument("--issue-type", default=ISSUE_TYPE)
+    parser.add_argument(
+        "--actor",
+        default=os.environ.get("JIRA_ACTOR", DEFAULT_ACTOR),
+        help="Authenticated Jira actor expected to create the tickets.",
+    )
+    parser.add_argument("--epic", default=DEFAULT_EPIC)
+    parser.add_argument("--epic-field", default=DEFAULT_EPIC_FIELD)
+    parser.add_argument(
+        "--master-source-doc",
+        required=True,
+        help="Master source document URL appended to every description.",
+    )
+    return parser.parse_args()
+
+
+def split_table_row(line: str) -> list[str]:
+    if not line.startswith("|") or not line.endswith("|"):
+        raise ValueError(f"Not a Markdown table row: {line[:100]}")
+    return [cell.strip() for cell in line[1:-1].split("|")]
+
+
+def parse_rows(path: Path) -> list[FrictionRow]:
+    text = path.read_text(encoding="utf-8")
+    rows: list[FrictionRow] = []
+    in_visible_table = False
+    header: list[str] | None = None
+    required = [
+        "PQ level",
+        "Status",
+        "Summary",
+        "Description",
+        "Source documents",
+        "Source authors",
+        "Assignee",
+    ]
+    used_columns = ["PQ level", "Status", "Summary", "Description"]
+    column_indexes: dict[str, int] = {}
+
+    for line_number, line in enumerate(text.splitlines(), 1):
+        if line.startswith("<!--"):
+            break
+        if line.startswith("|") and line.endswith("|") and header is None:
+            header = split_table_row(line)
+            missing = [column for column in required if column not in header]
+            if missing:
+                raise ValueError(
+                    f"{path}:{line_number}: missing required column(s) {missing!r}; "
+                    f"got {header!r}"
+                )
+            column_indexes = {column: header.index(column) for column in required}
+            in_visible_table = True
+            continue
+        if not in_visible_table or not line.startswith("|") or not line.endswith("|"):
+            continue
+
+        cells = split_table_row(line)
+        if all(re.fullmatch(r":?-+:?", cell.replace(" ", "")) for cell in cells):
+            continue
+        if len(cells) != len(header):
+            raise ValueError(
+                f"{path}:{line_number}: expected {len(header)} cells, found {len(cells)}"
+            )
+        rows.append(
+            FrictionRow(
+                *(cells[column_indexes[column]] for column in used_columns)
+            )
+        )
+
+    if not rows:
+        raise ValueError(f"No visible friction rows found in {path}")
+    return rows
+
+
+def markdown_to_jira(text: str) -> str:
+    """Convert the limited Markdown used by the friction table to Jira wiki text."""
+    text = html.unescape(text)
+    text = text.replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n")
+    text = MARKDOWN_LINK_RE.sub(r"[\1|\2]", text)
+    text = re.sub(r"\*\*([^*]+)\*\*", r"*\1*", text)
+    text = re.sub(r"`([^`]+)`", r"{{\1}}", text)
+    return text.strip()
+
+
+def jira_description(row: FrictionRow, args: argparse.Namespace) -> str:
+    parts = []
+    if row.status:
+        parts.append(f"*Status:* {row.status}")
+    parts.append(markdown_to_jira(row.description))
+    parts.append(args.master_source_doc)
+    return "\n\n".join(part for part in parts if part)
+
+
+def jira_summary(row: FrictionRow) -> str:
+    if not row.pq_level:
+        return row.summary
+    return f"[{row.pq_level}] {row.summary}"
+
+
+def transition_target(status: str) -> str | None:
+    normalized = status.strip().casefold().replace("’", "'")
+    if normalized == "fixed":
+        return "Done"
+    if normalized == "won't fix":
+        return "Won't Fix"
+    return None
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, unix_socket: str, host: str):
+        super().__init__(host)
+        self.unix_socket = unix_socket
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(self.unix_socket)
+
+
+def load_cookies() -> str:
+    with open(COOKIE_FILE, encoding="utf-8") as cookie_file:
+        cookies = json.load(cookie_file)
+    return "; ".join(f'{cookie["Name"]}={cookie["Value"]}' for cookie in cookies)
+
+
+def jira_request(method: str, path: str, body: dict | None = None) -> dict | None:
+    connection = UnixHTTPConnection(UNIX_PROXY, JIRA_HOST)
+    payload = json.dumps(body).encode() if body is not None else None
+    headers = {
+        "Host": JIRA_HOST,
+        "Cookie": load_cookies(),
+        "Content-Type": "application/json",
+        "X-Atlassian-Token": "no-check",
+    }
+    connection.request(method, path, body=payload, headers=headers)
+    response = connection.getresponse()
+    response_body = response.read()
+    if response.status not in (200, 201, 204):
+        raise RuntimeError(
+            f"Jira API {response.status}: {response_body.decode(errors='replace')}"
+        )
+    if not response_body:
+        return None
+    return json.loads(response_body)
+
+
+def jira_get(path: str) -> dict:
+    result = jira_request("GET", path)
+    if result is None:
+        raise RuntimeError(f"Jira returned an empty response for GET {path}")
+    return result
+
+
+def verify_actor(expected_actor: str) -> None:
+    myself = jira_get("/rest/api/2/myself")
+    actual_actor = myself.get("name") or myself.get("username") or myself.get("accountId")
+    if actual_actor != expected_actor:
+        raise RuntimeError(
+            f"Refusing to create tickets: Jira authenticated identity is "
+            f"{actual_actor!r}, expected {expected_actor!r}."
+        )
+
+
+def create_issue(
+    row: FrictionRow,
+    args: argparse.Namespace,
+    summary: str | None = None,
+    description: str | None = None,
+) -> str:
+    fields = {
+        "project": {"key": args.project},
+        "summary": summary if summary is not None else jira_summary(row),
+        "description": description if description is not None else jira_description(row, args),
+        "issuetype": {"name": args.issue_type},
+        "components": [{"name": COMPONENT}],
+        "assignee": {"name": DEFAULT_ASSIGNEE},
+        "reporter": {"name": args.actor},
+        args.epic_field: args.epic,
+    }
+    result = jira_request("POST", "/rest/api/2/issue", {"fields": fields})
+    if not result or not result.get("key"):
+        raise RuntimeError(f"Jira create returned no issue key for {row.summary}")
+    return result["key"]
+
+
+def transition_issue(issue_key: str, target_state: str) -> None:
+    transitions = jira_get(f"/rest/api/2/issue/{issue_key}/transitions")
+    target_id = None
+    for transition in transitions.get("transitions", []):
+        transition_names = [transition.get("name", "")]
+        transition_names.append(transition.get("to", {}).get("name", ""))
+        if any(name.casefold() == target_state.casefold() for name in transition_names):
+            target_id = transition["id"]
+            break
+    if not target_id:
+        available = [
+            transition.get("to", {}).get("name") or transition.get("name", "")
+            for transition in transitions.get("transitions", [])
+        ]
+        raise RuntimeError(
+            f"No transition to {target_state!r} found. Available: {available}"
+        )
+    jira_request(
+        "POST",
+        f"/rest/api/2/issue/{issue_key}/transitions",
+        {"transition": {"id": target_id}},
+    )
+
+
+def edit_text(body: str, suffix: str) -> str | None:
+    editor = os.environ.get("EDITOR") or os.environ.get("VISUAL") or "vi"
+    editor_command = shlex.split(editor)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", suffix=suffix, delete=False
+    ) as ticket_file:
+        ticket_file.write(body)
+        ticket_path = ticket_file.name
+    try:
+        result = subprocess.run([*editor_command, ticket_path], check=False)
+        if result.returncode != 0:
+            print("  Editor exited unsuccessfully; ticket was not created.")
+            return None
+        edited = open(ticket_path, encoding="utf-8").read().strip()
+        if not edited:
+            print("  Edited ticket is empty; ticket was not created.")
+            return None
+        return edited
+    finally:
+        try:
+            os.unlink(ticket_path)
+        except FileNotFoundError:
+            pass
+
+
+def edit_ticket(summary: str, description: str) -> tuple[str, str] | None:
+    template = f"# Summary\n{summary}\n\n# Description\n{description}\n"
+    edited = edit_text(template, ".jira-ticket.md")
+    if edited is None:
+        return None
+    marker = "\n# Description\n"
+    if not edited.startswith("# Summary\n") or marker not in edited:
+        print("  Edited ticket must retain '# Summary' and '# Description' headings.")
+        return None
+    edited_summary, edited_description = edited[len("# Summary\n") :].split(
+        marker, 1
+    )
+    edited_summary = edited_summary.strip()
+    edited_description = edited_description.strip()
+    if not edited_summary or not edited_description:
+        print("  Edited summary and description must both be non-empty.")
+        return None
+    return edited_summary, edited_description
+
+
+def prompt_for_ticket(
+    row: FrictionRow, summary: str, description: str
+) -> tuple[str, str, str]:
+    current_summary = summary
+    current_description = description
+    while True:
+        print("\n" + "=" * 80)
+        print("Proposed ticket from unified friction log")
+        print("=" * 80)
+        target_state = transition_target(row.status)
+        transition_description = target_state or "No transition"
+        print(
+            f"Summary:\n{current_summary}\n\n"
+            f"Description:\n{current_description}\n\n"
+            f"Jira transition after creation: {transition_description}"
+        )
+        print("=" * 80)
+        choice = input("[c]reate  [e]dit  [s]kip  [q]uit: ").strip().lower()
+        if choice in {"c", "create", "a", "add"}:
+            return "create", current_summary, current_description
+        if choice in {"s", "skip"}:
+            return "skip", current_summary, current_description
+        if choice in {"q", "quit"}:
+            return "quit", current_summary, current_description
+        if choice in {"e", "edit"}:
+            edited = edit_ticket(current_summary, current_description)
+            if edited is not None:
+                current_summary, current_description = edited
+            continue
+        print("Please choose create, edit, skip, or quit.")
+
+
+
+def run() -> int:
+    args = parse_args()
+    if args.actor != DEFAULT_ACTOR:
+        raise SystemExit(
+            f"Refusing to run: actor must be {DEFAULT_ACTOR!r}, got {args.actor!r}."
+        )
+
+    rows = parse_rows(args.markdown_file)
+    print(f"Parsed {len(rows)} friction rows from {args.markdown_file}")
+    print(f"Tickets planned: {len(rows)}")
+
+    if not args.execute:
+        print("\nDry run only. Re-run with --execute to create tickets.")
+        return 0
+
+    verify_actor(args.actor)
+    confirmed: list[tuple[FrictionRow, str, str]] = []
+    skipped = 0
+    reviewed = 0
+    for row in rows:
+        action, summary, description = prompt_for_ticket(
+            row, jira_summary(row), jira_description(row, args)
+        )
+        if action == "quit":
+            print("Stopped collecting confirmations.")
+            break
+        reviewed += 1
+        if action == "skip":
+            print(f"  Skipped ticket: {row.summary}")
+            skipped += 1
+            continue
+        confirmed.append((row, summary, description))
+
+    if not confirmed:
+        print(f"No tickets confirmed. Skipped {skipped}; reviewed {reviewed}/{len(rows)}.")
+        return 0
+
+    print(f"\nExecuting {len(confirmed)} confirmed ticket(s)...")
+    created = 0
+    transitioned = 0
+    failures: list[str] = []
+    for row, summary, description in confirmed:
+        print(f"Creating: {summary}")
+        try:
+            issue_key = create_issue(row, args, summary=summary, description=description)
+            print(f"  Created {issue_key}: https://jira.corp.stripe.com/browse/{issue_key}")
+            created += 1
+        except Exception as error:
+            failure = f"{summary}: create failed: {error}"
+            failures.append(failure)
+            print(f"  {failure}")
+            continue
+
+        target_state = transition_target(row.status)
+        if not target_state:
+            continue
+        try:
+            transition_issue(issue_key, target_state)
+            transitioned += 1
+            print(f"  Transitioned {issue_key} to {target_state}")
+        except Exception as error:
+            failure = f"{issue_key} ({summary}): transition to {target_state} failed: {error}"
+            failures.append(failure)
+            print(f"  {failure}")
+
+    print(
+        f"Created {created}/{len(confirmed)} confirmed Jira issues; "
+        f"skipped {skipped}; reviewed {reviewed}/{len(rows)}."
+    )
+    print(f"Transitioned {transitioned} Jira issues.")
+    if failures:
+        print(f"Failures ({len(failures)}):")
+        for failure in failures:
+            print(f"  - {failure}")
+    else:
+        print("Failures: none.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(run())
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        raise SystemExit(1)

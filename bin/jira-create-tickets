@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Bulk-create simple Jira tasks from one summary per input-file line.
+
+Usage:
+    jira-create-tickets /path/to/summaries.txt
+    jira-create-tickets /path/to/summaries.txt --epic TERMINAL-1234 \
+        --assignee billfinn --execute
+
+The command is dry-run by default. Blank lines are ignored. With --execute,
+it asks for one confirmation and then creates one TERMINAL Task per summary.
+Descriptions are intentionally empty.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import sys
+
+
+JIRA_HOST = "jira.corp.stripe.com"
+UNIX_PROXY = os.path.expanduser("~/.stripeproxy")
+COOKIE_FILE = os.path.expanduser("~/.jira.d/cookies.js")
+PROJECT = "TERMINAL"
+COMPONENT = "team:commercex"
+ISSUE_TYPE = "Task"
+EPIC_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]+-\d+$")
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, unix_socket: str, host: str):
+        super().__init__(host)
+        self.unix_socket = unix_socket
+
+    def connect(self) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(self.unix_socket)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("summary_file", type=Path)
+    parser.add_argument(
+        "--epic",
+        help="Epic key to link every created task to, for example TERMINAL-1234.",
+    )
+    parser.add_argument(
+        "--assignee",
+        help="Jira username to assign every created task to, for example billfinn.",
+    )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Create the tasks. Without this flag, print the plan only.",
+    )
+    return parser.parse_args()
+
+
+def load_summaries(path: Path) -> list[str]:
+    summaries = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
+    summaries = [summary for summary in summaries if summary]
+    if not summaries:
+        raise ValueError(f"{path} does not contain any non-empty ticket summaries")
+    return summaries
+
+
+def validate_epic(epic: str | None) -> None:
+    if epic and not EPIC_KEY_RE.fullmatch(epic):
+        raise ValueError(f"Invalid epic key {epic!r}; expected a Jira key such as TERMINAL-1234")
+
+
+def build_fields(summary: str, epic: str | None = None, assignee: str | None = None) -> dict:
+    fields = {
+        "project": {"key": PROJECT},
+        "summary": summary,
+        "description": "",
+        "issuetype": {"name": ISSUE_TYPE},
+        "components": [{"name": COMPONENT}],
+    }
+    if epic:
+        fields["customfield_10002"] = epic
+    if assignee:
+        fields["assignee"] = {"name": assignee}
+    return fields
+
+
+def load_cookies() -> str:
+    with open(COOKIE_FILE, encoding="utf-8") as cookie_file:
+        cookies = json.load(cookie_file)
+    return "; ".join(f'{cookie["Name"]}={cookie["Value"]}' for cookie in cookies)
+
+
+def create_issue(summary: str, epic: str | None, assignee: str | None) -> str:
+    connection = UnixHTTPConnection(UNIX_PROXY, JIRA_HOST)
+    try:
+        body = json.dumps({
+            "fields": build_fields(summary, epic=epic, assignee=assignee),
+        }).encode()
+        connection.request(
+            "POST",
+            "/rest/api/2/issue",
+            body=body,
+            headers={
+                "Host": JIRA_HOST,
+                "Cookie": load_cookies(),
+                "Content-Type": "application/json",
+            },
+        )
+        response = connection.getresponse()
+        response_body = response.read()
+    finally:
+        connection.close()
+
+    if response.status not in (200, 201):
+        detail = response_body.decode(errors="replace")
+        raise RuntimeError(f"Jira API {response.status}: {detail}")
+    try:
+        result = json.loads(response_body)
+    except json.JSONDecodeError as error:
+        raise RuntimeError("Jira returned an invalid create response") from error
+    issue_key = result.get("key")
+    if not issue_key:
+        raise RuntimeError(f"Jira create returned no issue key for {summary!r}")
+    return issue_key
+
+
+def print_plan(summaries: list[str], epic: str | None, assignee: str | None) -> None:
+    print(f"Would create {len(summaries)} {ISSUE_TYPE.lower()} issue(s) in {PROJECT}.")
+    print(f"Component: {COMPONENT}")
+    print(f"Epic: {epic or '(none)'}")
+    print(f"Assignee: {assignee or '(Jira default)'}")
+    print("Summaries:")
+    for index, summary in enumerate(summaries, 1):
+        print(f"  {index}. {summary}")
+
+
+def main() -> int:
+    args = parse_args()
+    try:
+        validate_epic(args.epic)
+        summaries = load_summaries(args.summary_file)
+    except (OSError, ValueError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+
+    print_plan(summaries, args.epic, args.assignee)
+    if not args.execute:
+        print("\nDry run only. Re-run with --execute to create these tasks.")
+        return 0
+
+    answer = input(f"\nCreate {len(summaries)} Jira task(s)? [y/N] ").strip().lower()
+    if answer != "y":
+        print("Cancelled.")
+        return 0
+
+    created = 0
+    failures = 0
+    for index, summary in enumerate(summaries, 1):
+        try:
+            issue_key = create_issue(summary, args.epic, args.assignee)
+            created += 1
+            print(f"  [{index}/{len(summaries)}] Created {issue_key}: https://jira.corp.stripe.com/browse/{issue_key}")
+        except Exception as error:
+            failures += 1
+            print(f"  [{index}/{len(summaries)}] Failed {summary!r}: {error}", file=sys.stderr)
+
+    print(f"\nCreated {created}/{len(summaries)} Jira task(s).")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

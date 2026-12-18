@@ -1,0 +1,466 @@
+#!/usr/bin/env python3
+"""Create Jira issues from a Google Doc implementation review friction log.
+
+Usage:
+    1. Open the Google Doc, Cmd+A, Cmd+C
+    2. Run: jira-create-impl-review-issues
+
+Reads from clipboard (pbpaste). Issues are created in TERMINAL project
+with component team:commercex, linked as "child of" the parent IMPLREV ticket.
+"""
+
+import http.client
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+
+JIRA_HOST = "jira.corp.stripe.com"
+UNIX_PROXY = os.path.expanduser("~/.stripeproxy")
+COOKIE_FILE = os.path.expanduser("~/.jira.d/cookies.js")
+
+PROJECT = "TERMINAL"
+COMPONENT = "team:commercex"
+ISSUE_TYPE = "Bug"
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, unix_socket, host):
+        super().__init__(host)
+        self.unix_socket = unix_socket
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(self.unix_socket)
+
+
+def load_cookies():
+    with open(COOKIE_FILE) as f:
+        cookies = json.load(f)
+    return "; ".join(f'{c["Name"]}={c["Value"]}' for c in cookies)
+
+
+def jira_request(method, path, body=None, content_type="application/json"):
+    conn = UnixHTTPConnection(UNIX_PROXY, JIRA_HOST)
+    headers = {
+        "Host": JIRA_HOST,
+        "Cookie": load_cookies(),
+        "Content-Type": content_type,
+        "X-Atlassian-Token": "no-check",
+    }
+    conn.request(method, path, body=body, headers=headers)
+    resp = conn.getresponse()
+    resp_body = resp.read()
+    if resp.status not in (200, 201, 204):
+        raise RuntimeError(f"Jira API {resp.status}: {resp_body.decode()}")
+    if resp_body:
+        return json.loads(resp_body)
+    return None
+
+
+def jira_get(path):
+    return jira_request("GET", path)
+
+
+def jira_post(path, data):
+    return jira_request("POST", path, body=json.dumps(data).encode())
+
+
+def jira_upload_attachment(issue_key, filepath, filename):
+    boundary = "----FormBoundary7MA4YWxkTrZu0gW"
+    with open(filepath, "rb") as f:
+        file_data = f.read()
+
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n"
+    ).encode() + file_data + f"\r\n--{boundary}--\r\n".encode()
+
+    conn = UnixHTTPConnection(UNIX_PROXY, JIRA_HOST)
+    headers = {
+        "Host": JIRA_HOST,
+        "Cookie": load_cookies(),
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "X-Atlassian-Token": "no-check",
+    }
+    conn.request("POST", f"/rest/api/2/issue/{issue_key}/attachments", body=body, headers=headers)
+    resp = conn.getresponse()
+    resp_body = resp.read()
+    if resp.status not in (200, 201):
+        raise RuntimeError(f"Attachment upload failed {resp.status}: {resp_body.decode()}")
+    return json.loads(resp_body)
+
+
+def link_child_of(child_key, parent_key):
+    """Link child_key as 'child of' parent_key."""
+    data = {
+        "type": {"name": "Parent Child"},
+        "outwardIssue": {"key": child_key},
+        "inwardIssue": {"key": parent_key},
+    }
+    jira_post("/rest/api/2/issueLink", data)
+
+
+def create_issue(summary, description, labels=None):
+    fields = {
+        "project": {"key": PROJECT},
+        "summary": summary,
+        "description": description,
+        "issuetype": {"name": ISSUE_TYPE},
+        "components": [{"name": COMPONENT}],
+    }
+    if labels:
+        fields["labels"] = labels
+    return jira_post("/rest/api/2/issue", {"fields": fields})
+
+
+def download_image(url):
+    """Download image to a temp file, return (path, filename) or (None, None)."""
+    try:
+        filename = re.sub(r'[?#].*', '', url.split("/")[-1])
+        if not filename:
+            filename = "screenshot.png"
+        if not re.search(r'\.(png|jpg|jpeg|gif|webp)$', filename, re.I):
+            filename += ".png"
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(filename)[1])
+        tmp.close()
+        subprocess.run(["curl", "-sL", "-o", tmp.name, url], check=True, timeout=30)
+        if os.path.getsize(tmp.name) > 0:
+            return tmp.name, filename
+        os.unlink(tmp.name)
+    except Exception:
+        pass
+    return None, None
+
+
+def parse_friction_log(content):
+    """Parse friction log entries from the doc content.
+
+    Returns (parent_ticket, issues) where issues is a list of dicts with:
+        category, description, next_steps, screenshot_urls
+    """
+    parent_ticket = None
+    match = re.search(r"(IMPLREV-\d+)", content)
+    if match:
+        parent_ticket = match.group(1)
+
+    issues = []
+    lines = content.split("\n")
+
+    in_friction_log = False
+    current = None
+    reading_next_steps = False
+
+    for line in lines:
+        stripped = line.strip()
+
+        if re.search(r"Friction [Ll]og", stripped):
+            in_friction_log = True
+            continue
+
+        if not in_friction_log:
+            continue
+
+        if stripped.startswith("Stream of consciousness"):
+            break
+
+        question_match = re.match(r"(❓\s*Question.*)", stripped)
+        if question_match:
+            if current and current["description"].strip():
+                issues.append(current)
+            current = {
+                "category": "",
+                "first_col": question_match.group(1).strip(),
+                "description": "",
+                "next_steps": "",
+                "screenshot_urls": [],
+            }
+            reading_next_steps = False
+            continue
+
+        pq_match = re.match(r"(PQ-\d+:\s*\S+)", stripped)
+        if pq_match:
+            if current and current["description"].strip():
+                issues.append(current)
+            current = {
+                "category": pq_match.group(0).strip(),
+                "first_col": pq_match.group(0).strip(),
+                "description": "",
+                "next_steps": "",
+                "screenshot_urls": [],
+            }
+            reading_next_steps = False
+            continue
+
+        if current is None:
+            continue
+
+        is_next_steps = (
+            stripped.startswith("—")
+            or stripped.startswith("In progress")
+            or stripped.startswith("Won't Do")
+            or stripped.startswith("Won't Fix")
+            or stripped.startswith("Completed")
+            or stripped.startswith("BL approval")
+            or bool(re.match(r"[A-Z][A-Z0-9]+-\d+", stripped))
+            or "jira.corp.stripe.com/browse/" in stripped
+        )
+
+        if is_next_steps:
+            reading_next_steps = True
+            current["next_steps"] = stripped
+            continue
+
+        if reading_next_steps:
+            if stripped and not stripped.startswith("PQ-") and not stripped.startswith("❓"):
+                current["next_steps"] += "\n" + stripped
+                continue
+            else:
+                reading_next_steps = False
+
+        if not stripped:
+            continue
+
+        img_match = re.findall(r'(https?://\S+\.(?:png|jpg|jpeg|gif|webp)\S*)', stripped)
+        for url in img_match:
+            current["screenshot_urls"].append(url)
+
+        text = re.sub(r'\[.*?\]', '', stripped)
+        text = text.strip()
+        if text:
+            current["description"] += text + "\n"
+
+    if current and current["description"].strip():
+        issues.append(current)
+
+    return parent_ticket, issues
+
+
+def generate_summaries(issues):
+    """Generate brief Jira titles for all issues in a single Claude call."""
+    numbered = []
+    for i, issue in enumerate(issues, 1):
+        numbered.append(f"--- ISSUE {i} ---\n{issue['description'].strip()}")
+    batch_text = "\n\n".join(numbered)
+
+    prompt = (
+        "For each numbered issue below, write a concise Jira ticket title (under 80 chars). "
+        "Output one title per line, prefixed with the issue number like:\n"
+        "1: Title here\n"
+        "2: Title here\n\n"
+        "Output ONLY the numbered titles, nothing else.\n\n"
+        + batch_text
+    )
+
+    titles = {}
+    try:
+        result = subprocess.run(
+            ["claude", "--print", "--model", "haiku", "-p", prompt],
+            capture_output=True, text=True, timeout=60
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            for line in result.stdout.strip().split("\n"):
+                m = re.match(r"(\d+):\s*(.+)", line.strip())
+                if m:
+                    idx = int(m.group(1)) - 1
+                    title = m.group(2).strip().strip('"\'')
+                    titles[idx] = title[:100]
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        pass
+
+    for i, issue in enumerate(issues):
+        if i not in titles:
+            first_line = issue["description"].strip().split("\n")[0].strip()
+            titles[i] = first_line[:100]
+
+    return [titles[i] for i in range(len(issues))]
+
+
+def format_jira_description(issue):
+    """Format description for Jira ticket body."""
+    parts = []
+    if issue["category"]:
+        parts.append(f"*Category:* {issue['category']}")
+        parts.append("")
+    parts.append(issue["description"].strip())
+
+    if issue["next_steps"]:
+        parts.append("")
+        parts.append("*Next Steps:*")
+        parts.append(issue["next_steps"])
+
+    return "\n".join(parts)
+
+
+def get_pq_label(category):
+    match = re.search(r"PQ-(\d+)", category)
+    if match:
+        return f"pq-{match.group(1)}"
+    return None
+
+
+def read_clipboard():
+    """Read content from macOS clipboard via pbpaste."""
+    result = subprocess.run(["pbpaste"], capture_output=True, text=True)
+    if result.returncode != 0:
+        print("Error: pbpaste failed.")
+        sys.exit(1)
+    return result.stdout
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        sys.exit(0)
+
+    print("Reading from clipboard (pbpaste)...")
+    content = read_clipboard()
+
+    if not content.strip():
+        print("Error: Clipboard is empty. Copy the Google Doc first (Cmd+A, Cmd+C).")
+        sys.exit(1)
+
+    parent_ticket, issues = parse_friction_log(content)
+
+    if not parent_ticket:
+        parent_ticket = input("Parent IMPLREV ticket not found. Enter key (e.g. IMPLREV-1558): ").strip()
+        if not parent_ticket:
+            print("No parent ticket specified. Aborting.")
+            sys.exit(1)
+
+    if not issues:
+        print("Error: No friction log issues found in clipboard content.")
+        print()
+        print("Expected format: a Google Doc with a 'Friction Log' section containing")
+        print("entries starting with 'PQ-0:', 'PQ-1:', 'PQ-2:', etc.")
+        print()
+        print("Make sure you copied the full document (Cmd+A, Cmd+C).")
+        sys.exit(1)
+
+    # Filter out issues that already have a Jira ticket linked in next_steps
+    jira_key_pattern = re.compile(r"[A-Z][A-Z0-9]+-\d+")
+    skipped_linked = []
+    remaining = []
+    for issue in issues:
+        if jira_key_pattern.search(issue["next_steps"]):
+            skipped_linked.append(issue)
+        else:
+            remaining.append(issue)
+
+    if skipped_linked:
+        print(f"\nSkipping {len(skipped_linked)} issue(s) that already have Jira tickets linked.")
+
+    # For issues without a PQ category, ask whether to create a ticket
+    to_create = []
+    for issue in remaining:
+        if not issue["category"]:
+            first_col = issue.get("first_col", "")
+            first_desc_line = issue["description"].strip().split("\n")[0][:80]
+            print(f"\nNo PQ value:")
+            if first_col:
+                print(f"  Column 1: {first_col}")
+            print(f"  Description: {first_desc_line}")
+            answer = input("  Create a ticket? [y/N] ").strip().lower()
+            if answer == "y":
+                to_create.append(issue)
+        else:
+            to_create.append(issue)
+
+    issues = to_create
+
+    if not issues:
+        print("\nNo issues to create.")
+        sys.exit(0)
+
+    print(f"\nWill create {len(issues)} issue(s).")
+    print(f"Parent ticket: {parent_ticket}")
+    print(f"Project: {PROJECT}, Component: {COMPONENT}")
+    print()
+    print("Generating titles...", end="", flush=True)
+    summaries = generate_summaries(issues)
+    print(" done.")
+    print()
+    print("=" * 80)
+    print(" DRY RUN — Issues to be created:")
+    print("=" * 80)
+
+    for i, issue in enumerate(issues):
+        summary = summaries[i]
+        pq = issue["category"] or "(no PQ)"
+        pq_label = get_pq_label(pq) or ""
+        print()
+        print(f"  #{i+1}  [{pq}]  Labels: [{pq_label}]")
+        print(f"  Title: {summary}")
+        print(f"  Description:")
+        for desc_line in issue["description"].strip().split("\n"):
+            print(f"    {desc_line}")
+        if issue["next_steps"]:
+            print(f"  Next Steps:")
+            for ns_line in issue["next_steps"].split("\n"):
+                print(f"    {ns_line}")
+        if issue["screenshot_urls"]:
+            print(f"  Screenshots: {len(issue['screenshot_urls'])} image(s) to attach")
+        print(f"  Link: child of {parent_ticket}")
+        print("  " + "-" * 70)
+
+    print()
+    confirm = input(f"Create {len(issues)} issues in {PROJECT}? [y/N] ").strip().lower()
+    if confirm != "y":
+        print("Aborted.")
+        sys.exit(0)
+
+    print()
+    created = []
+    for i, issue in enumerate(issues, 1):
+        summary = summaries[i - 1]
+        description = format_jira_description(issue)
+        pq_label = get_pq_label(issue["category"])
+        labels = [pq_label] if pq_label else []
+
+        sys.stdout.write(f"  [{i}/{len(issues)}] Creating: {summary[:55]}...")
+        sys.stdout.flush()
+
+        try:
+            result = create_issue(summary, description, labels=labels)
+            issue_key = result["key"]
+            sys.stdout.write(f" {issue_key}")
+            sys.stdout.flush()
+
+            if parent_ticket:
+                try:
+                    link_child_of(issue_key, parent_ticket)
+                    sys.stdout.write(f" ← {parent_ticket}")
+                except Exception as e:
+                    sys.stdout.write(f" (link err: {e})")
+                sys.stdout.flush()
+
+            for url in issue.get("screenshot_urls", []):
+                path, filename = download_image(url)
+                if path:
+                    try:
+                        jira_upload_attachment(issue_key, path, filename)
+                        sys.stdout.write(" +img")
+                    except Exception:
+                        sys.stdout.write(" (img err)")
+                    finally:
+                        os.unlink(path)
+                    sys.stdout.flush()
+
+            created.append(issue_key)
+            print(" ✓")
+        except Exception as e:
+            print(f" FAILED: {e}")
+
+    print(f"\nCreated {len(created)}/{len(issues)} issues.")
+    if created:
+        print(f"\nView in Jira:")
+        for key in created:
+            print(f"  https://jira.corp.stripe.com/browse/{key}")
+
+
+if __name__ == "__main__":
+    main()

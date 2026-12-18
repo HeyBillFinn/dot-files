@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""One-off: invert parent-child links for tickets on the clipboard.
+
+Usage:
+    1. Copy a list of Jira ticket keys (one per line, or comma/space separated)
+    2. Run: fix-impl-review-links <PARENT-KEY>
+
+Reads ticket keys from clipboard (pbpaste), confirms each has a Parent Child
+link with PARENT-KEY, deletes it, and re-adds it inverted.
+"""
+
+import http.client
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+
+JIRA_HOST = "jira.corp.stripe.com"
+UNIX_PROXY = os.path.expanduser("~/.stripeproxy")
+COOKIE_FILE = os.path.expanduser("~/.jira.d/cookies.js")
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, unix_socket, host):
+        super().__init__(host)
+        self.unix_socket = unix_socket
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(self.unix_socket)
+
+
+def load_cookies():
+    with open(COOKIE_FILE) as f:
+        cookies = json.load(f)
+    return "; ".join(f'{c["Name"]}={c["Value"]}' for c in cookies)
+
+
+def jira_req(method, path, body=None):
+    conn = UnixHTTPConnection(UNIX_PROXY, JIRA_HOST)
+    headers = {
+        "Host": JIRA_HOST,
+        "Cookie": load_cookies(),
+        "Content-Type": "application/json",
+        "X-Atlassian-Token": "no-check",
+    }
+    conn.request(method, path, body=body, headers=headers)
+    resp = conn.getresponse()
+    resp_body = resp.read()
+    return resp.status, resp_body
+
+
+def get_links(issue_key):
+    status, body = jira_req("GET", f"/rest/api/2/issue/{issue_key}?fields=issuelinks")
+    if status != 200:
+        return None
+    data = json.loads(body)
+    return data.get("fields", {}).get("issuelinks", [])
+
+
+def delete_link(link_id):
+    status, _ = jira_req("DELETE", f"/rest/api/2/issueLink/{link_id}")
+    return status in (200, 204)
+
+
+def create_link(child_key, parent_key):
+    data = {
+        "type": {"name": "Parent Child"},
+        "outwardIssue": {"key": child_key},
+        "inwardIssue": {"key": parent_key},
+    }
+    status, body = jira_req("POST", "/rest/api/2/issueLink", body=json.dumps(data).encode())
+    if status not in (200, 201):
+        raise RuntimeError(f"{status}: {body.decode()}")
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print("Usage: fix-impl-review-links <PARENT-KEY>")
+        print("Reads ticket keys from clipboard (pbpaste).")
+        print("Inverts Parent Child links between each ticket and PARENT-KEY.")
+        sys.exit(0 if sys.argv[-1] in ("-h", "--help") else 1)
+
+    parent_key = sys.argv[1].upper()
+
+    clipboard = subprocess.run(["pbpaste"], capture_output=True, text=True).stdout
+    keys = re.findall(r"[A-Z][A-Z0-9_]+-\d+", clipboard)
+    keys = [k for k in keys if k != parent_key]
+
+    if not keys:
+        print("Error: No ticket keys found on clipboard.")
+        sys.exit(1)
+
+    print(f"Found {len(keys)} tickets on clipboard.")
+    print(f"Inverting Parent Child links with {parent_key}.")
+    print()
+
+    for key in keys:
+        sys.stdout.write(f"  {key}: ")
+        sys.stdout.flush()
+
+        links = get_links(key)
+        if links is None:
+            print("NOT FOUND")
+            continue
+
+        found_link = None
+        for link in links:
+            if link.get("type", {}).get("name") != "Parent Child":
+                continue
+            other_key = link.get("inwardIssue", {}).get("key") or link.get("outwardIssue", {}).get("key")
+            if other_key == parent_key:
+                found_link = link
+                break
+
+        if found_link:
+            if delete_link(found_link["id"]):
+                sys.stdout.write("deleted old link, ")
+            else:
+                print("delete FAILED")
+                continue
+            sys.stdout.flush()
+        else:
+            sys.stdout.write("no existing link, ")
+            sys.stdout.flush()
+
+        try:
+            create_link(child_key=key, parent_key=parent_key)
+            print(f"re-linked (child of {parent_key}) ✓")
+        except Exception as e:
+            print(f"FAILED: {e}")
+
+
+if __name__ == "__main__":
+    main()
