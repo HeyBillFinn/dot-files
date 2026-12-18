@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""Interactively triage open pull requests on Stripe's GitHub Enterprise."""
+
+import curses
+import json
+import os
+import subprocess
+import sys
+import threading
+import webbrowser
+from datetime import datetime, timedelta, timezone
+
+
+GITHUB_HOST = "git.corp.stripe.com"
+CST = timezone(timedelta(hours=-6), "CST")
+AUTHORS = (
+    "example-user-3",
+    "reviewer",
+    "example-user-8",
+    "example-user-6",
+    "example-user-1",
+    "billfinn",
+    "example-user-2",
+    "example-user-5",
+    "example-user-10",
+)
+UPDATE_GROUPS = (
+    ("business_day", "Updated within the past 1 business day"),
+    ("week", "Updated in the past week"),
+    ("older", "Updated more than 1 week ago"),
+)
+
+PULL_REQUEST_FIELDS = """
+nodes {
+  ... on PullRequest {
+    author { login }
+    assignees(first: 10) { totalCount nodes { login } }
+    isDraft
+    number
+    repository { nameWithOwner }
+    reviewDecision
+    state
+    title
+    updatedAt
+    url
+  }
+}
+pageInfo { hasNextPage endCursor }
+"""
+
+
+def _run_graphql(query, variables=None):
+    command = [
+        "gh",
+        "api",
+        "graphql",
+        "--hostname",
+        GITHUB_HOST,
+        "-f",
+        f"query={query}",
+    ]
+    for name, value in (variables or {}).items():
+        command.extend(["-f", f"{name}={value}"])
+
+    env = os.environ.copy()
+    env["GH_HOST"] = GITHUB_HOST
+    try:
+        completed = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+    except FileNotFoundError as error:
+        raise RuntimeError("GitHub CLI (`gh`) is not installed") from error
+
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or completed.stdout.strip()
+        raise RuntimeError(detail or "GitHub query failed")
+
+    try:
+        response = json.loads(completed.stdout)
+    except json.JSONDecodeError as error:
+        raise RuntimeError("GitHub returned an invalid response") from error
+    errors = response.get("errors") or []
+    if errors:
+        messages = [error.get("message", "unknown GraphQL error") for error in errors]
+        raise RuntimeError("GitHub query failed: " + "; ".join(messages))
+    return response
+
+
+def _initial_search_query():
+    searches = []
+    for index, author in enumerate(AUTHORS):
+        search_text = json.dumps(
+            f"is:pr is:open author:{author} sort:updated-desc"
+        )
+        searches.append(
+            f"user{index}: search("
+            f"query: {search_text}, type: ISSUE, first: 100"
+            f") {{ {PULL_REQUEST_FIELDS} }}"
+        )
+    return "query {\n" + "\n".join(searches) + "\n}"
+
+
+def _additional_page(author, cursor):
+    query = f"""
+query($searchQuery: String!, $cursor: String!) {{
+  search(query: $searchQuery, type: ISSUE, first: 100, after: $cursor) {{
+    {PULL_REQUEST_FIELDS}
+  }}
+}}
+"""
+    response = _run_graphql(
+        query,
+        {
+            "searchQuery": f"is:pr is:open author:{author} sort:updated-desc",
+            "cursor": cursor,
+        },
+    )
+    return response.get("data", {}).get("search", {})
+
+
+def _status(node):
+    if node.get("isDraft"):
+        return "Draft"
+    if node.get("reviewDecision") == "APPROVED":
+        return "Approved"
+    return "Open"
+
+
+def _pull_request(node):
+    author = node.get("author") or {}
+    assignees = node.get("assignees") or {}
+    assignee_names = [
+        assignee.get("login")
+        for assignee in (assignees.get("nodes") or [])
+        if assignee and assignee.get("login")
+    ]
+    remaining_assignees = max(
+        0, (assignees.get("totalCount") or len(assignee_names)) - len(assignee_names)
+    )
+    if remaining_assignees:
+        assignee_names.append(f"+{remaining_assignees}")
+    repository = node.get("repository") or {}
+    repository_name = (repository.get("nameWithOwner") or "").strip()
+    short_repository = repository_name.split("/", 1)[-1]
+    number = node.get("number")
+    return {
+        "author": author.get("login") or "unknown",
+        "assignees": ", ".join(assignee_names) or "—",
+        "number": number,
+        "repository": short_repository,
+        "status": _status(node),
+        "title": " ".join((node.get("title") or "").split()),
+        "updated_at": node.get("updatedAt") or "",
+        "updated": _format_updated(node.get("updatedAt") or ""),
+        "link": f"{short_repository}#{number}" if short_repository and number else "",
+        "url": (node.get("url") or "").strip(),
+    }
+
+
+def _parse_updated(value):
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(CST)
+    except (AttributeError, ValueError):
+        return None
+
+
+def _format_updated(value):
+    parsed = _parse_updated(value)
+    if parsed is None:
+        return value
+    return parsed.strftime("%Y-%m-%d %H:%M")
+
+
+def fetch_pull_requests():
+    """Fetch all open PRs for AUTHORS, including their review status."""
+    response = _run_graphql(_initial_search_query())
+    data = response.get("data")
+    if not isinstance(data, dict):
+        errors = response.get("errors") or []
+        message = errors[0].get("message") if errors else "missing response data"
+        raise RuntimeError(f"GitHub query failed: {message}")
+
+    nodes = []
+    for index, author in enumerate(AUTHORS):
+        search = data.get(f"user{index}") or {}
+        nodes.extend(search.get("nodes") or [])
+        page_info = search.get("pageInfo") or {}
+        while page_info.get("hasNextPage"):
+            cursor = page_info.get("endCursor")
+            if not cursor:
+                raise RuntimeError(f"GitHub pagination failed for {author}")
+            search = _additional_page(author, cursor)
+            nodes.extend(search.get("nodes") or [])
+            page_info = search.get("pageInfo") or {}
+
+    pull_requests = {}
+    for node in nodes:
+        # The search already asks for open PRs, but retain a defensive state check
+        # so closed or merged results can never appear in the table.
+        if not isinstance(node, dict) or node.get("state") != "OPEN":
+            continue
+        pull_request = _pull_request(node)
+        if pull_request["url"]:
+            pull_requests[pull_request["url"]] = pull_request
+
+    return sorted(
+        pull_requests.values(),
+        key=lambda pull_request: pull_request["updated_at"],
+        reverse=True,
+    )
+
+
+def _filter_by_author(pull_requests, author_filter):
+    if author_filter is None:
+        return pull_requests
+    return [
+        pull_request
+        for pull_request in pull_requests
+        if pull_request["author"] == author_filter
+    ]
+
+
+def _next_author_filter(author_filter):
+    filters = (None, *AUTHORS)
+    try:
+        index = filters.index(author_filter)
+    except ValueError:
+        return None
+    return filters[(index + 1) % len(filters)]
+
+
+def _previous_business_day(moment):
+    cutoff = moment
+    while True:
+        cutoff -= timedelta(days=1)
+        if cutoff.weekday() < 5:
+            return cutoff
+
+
+def _update_group(pull_request, now=None):
+    now = now or datetime.now(CST)
+    updated = _parse_updated(pull_request.get("updated_at"))
+    if updated is None:
+        return "older"
+    if updated >= _previous_business_day(now):
+        return "business_day"
+    if updated >= now - timedelta(days=7):
+        return "week"
+    return "older"
+
+
+def _grouped_rows(pull_requests, now=None):
+    now = now or datetime.now(CST)
+    grouped_pull_requests = {key: [] for key, _ in UPDATE_GROUPS}
+    for index, pull_request in enumerate(pull_requests):
+        grouped_pull_requests[_update_group(pull_request, now)].append(
+            (index, pull_request)
+        )
+
+    rows = []
+    for key, label in UPDATE_GROUPS:
+        group = grouped_pull_requests[key]
+        if not group:
+            continue
+        rows.append({"kind": "header", "label": label})
+        rows.extend(
+            {
+                "kind": "pull_request",
+                "index": index,
+                "pull_request": pull_request,
+            }
+            for index, pull_request in group
+        )
+    return rows
+
+
+def _selected_row(grouped_rows, cursor):
+    for row_index, row in enumerate(grouped_rows):
+        if row.get("kind") == "pull_request" and row.get("index") == cursor:
+            return row_index
+    return 0
+
+
+def _clip(value, width):
+    if width <= 0:
+        return ""
+    if len(value) <= width:
+        return value
+    if width == 1:
+        return "…"
+    return value[: width - 1] + "…"
+
+
+def _column_widths(pull_requests, terminal_width):
+    columns = (
+        ("status", "STATUS", 8, 6),
+        ("author", "AUTHOR", 12, 6),
+        ("assignees", "ASSIGNEES", 20, 8),
+        ("repository", "REPO", 30, 10),
+        ("updated", "UPDATED (CST)", 16, 13),
+        ("title", "TITLE", 100, 12),
+        ("link", "LINK", 40, 10),
+    )
+    widths = {}
+    minimums = {}
+    for key, header, maximum, minimum in columns:
+        natural = max(
+            [len(header)] + [len(str(pull_request.get(key, ""))) for pull_request in pull_requests]
+        )
+        widths[key] = min(maximum, natural)
+        minimums[key] = min(minimum, widths[key])
+
+    separators_width = 2 * (len(columns) - 1)
+    available = max(len(columns), terminal_width - 1 - separators_width)
+    reduction_order = ("link", "title", "repository", "assignees", "author")
+    excess = max(0, sum(widths.values()) - available)
+    for key in reduction_order:
+        reduction = min(excess, widths[key] - minimums[key])
+        widths[key] -= reduction
+        excess -= reduction
+
+    # Very narrow terminals cannot accommodate the preferred minimums. Keep
+    # every column visible and let the least identifying columns shrink first.
+    hard_minimums = {
+        "status": 4,
+        "author": 4,
+        "assignees": 4,
+        "repository": 5,
+        "updated": 8,
+        "title": 5,
+        "link": 5,
+    }
+    for key in (*reduction_order, "updated", "status"):
+        reduction = min(excess, widths[key] - hard_minimums[key])
+        widths[key] -= reduction
+        excess -= reduction
+
+    return widths
+
+
+def _safe_addnstr(stdscr, row, column, value, width, attributes=0):
+    if width <= 0:
+        return
+    try:
+        stdscr.addnstr(row, column, value, width, attributes)
+    except curses.error:
+        # Curses can reject a write to the terminal's bottom-right cell.
+        pass
+
+
+def draw_table(
+    stdscr,
+    pull_requests,
+    grouped_rows,
+    cursor,
+    scroll_offset,
+    message=None,
+    author_filter=None,
+    total_count=None,
+):
+    height, width = stdscr.getmaxyx()
+    stdscr.erase()
+
+    if author_filter is None:
+        count_label = f"{len(pull_requests)} open pull request(s)"
+    else:
+        count_label = (
+            f"{len(pull_requests)} of {total_count} open pull request(s) — "
+            f"author={author_filter}"
+        )
+    title = f" GitHub PR Triage — {count_label} "
+    _safe_addnstr(stdscr, 0, 0, title.center(width), max(0, width - 1), curses.A_BOLD)
+
+    column_widths = _column_widths(pull_requests, width)
+    columns = (
+        ("status", "STATUS"),
+        ("author", "AUTHOR"),
+        ("assignees", "ASSIGNEES"),
+        ("repository", "REPO"),
+        ("updated", "UPDATED (CST)"),
+        ("title", "TITLE"),
+        ("link", "LINK"),
+    )
+    header = "  ".join(
+        f"{_clip(label, column_widths[key]):<{column_widths[key]}}"
+        for key, label in columns
+    )
+    if height > 1:
+        _safe_addnstr(stdscr, 1, 0, header, max(0, width - 1), curses.A_DIM)
+
+    list_height = max(0, height - 3)
+    for row_offset in range(list_height):
+        row_index = scroll_offset + row_offset
+        if row_index >= len(grouped_rows):
+            break
+        grouped_row = grouped_rows[row_index]
+        screen_row = row_offset + 2
+        if grouped_row["kind"] == "header":
+            label = f"── {grouped_row['label']} "
+            rule = label + "─" * max(0, width - len(label) - 1)
+            _safe_addnstr(
+                stdscr,
+                screen_row,
+                0,
+                rule,
+                max(0, width - 1),
+                curses.A_BOLD | curses.A_DIM,
+            )
+            continue
+
+        index = grouped_row["index"]
+        pull_request = grouped_row["pull_request"]
+        cells = (
+            f"{_clip(str(pull_request.get(key, '')), column_widths[key]):<{column_widths[key]}}"
+            for key, _ in columns
+        )
+        line = "  ".join(cells)
+        selected_attributes = curses.A_REVERSE if index == cursor else 0
+        _safe_addnstr(
+            stdscr,
+            screen_row,
+            0,
+            line.ljust(max(0, width - 1)),
+            max(0, width - 1),
+            selected_attributes,
+        )
+        color_pairs = {"Draft": 2, "Open": 3, "Approved": 4}
+        status_attributes = curses.A_BOLD | selected_attributes
+        if curses.has_colors():
+            status_attributes |= curses.color_pair(
+                color_pairs.get(pull_request["status"], 0)
+            )
+        status_width = column_widths["status"]
+        status_cell = f"{_clip(pull_request['status'], status_width):<{status_width}}"
+        _safe_addnstr(
+            stdscr,
+            screen_row,
+            0,
+            status_cell,
+            status_width,
+            status_attributes,
+        )
+
+    filter_label = author_filter or "all"
+    footer = message or (
+        " [j/k or ↑/↓] navigate  [f] author="
+        f"{filter_label}  [v] browse  [r] refresh  [q] quit "
+    )
+    if height:
+        _safe_addnstr(
+            stdscr,
+            height - 1,
+            0,
+            footer.center(width),
+            max(0, width - 1),
+            curses.A_DIM,
+        )
+    stdscr.refresh()
+
+
+def _with_status(stdscr, message, function):
+    height, width = stdscr.getmaxyx()
+    result = {}
+
+    def run():
+        try:
+            result["value"] = function()
+        except Exception as error:
+            result["error"] = error
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    frames = "|/-\\"
+    frame = 0
+    while thread.is_alive():
+        if height:
+            _safe_addnstr(
+                stdscr,
+                height - 1,
+                0,
+                f" {frames[frame % len(frames)]} {message}".ljust(width),
+                max(0, width - 1),
+                curses.A_BOLD,
+            )
+            stdscr.refresh()
+        thread.join(timeout=0.12)
+        frame += 1
+
+    if "error" in result:
+        raise result["error"]
+    return result.get("value")
+
+
+def curses_main(stdscr):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    curses.use_default_colors()
+    if curses.has_colors():
+        curses.init_pair(2, curses.COLOR_YELLOW, -1)
+        curses.init_pair(3, curses.COLOR_CYAN, -1)
+        curses.init_pair(4, curses.COLOR_GREEN, -1)
+
+    pull_requests = _with_status(
+        stdscr,
+        f"Fetching open PRs from {GITHUB_HOST}...",
+        fetch_pull_requests,
+    )
+    cursor = 0
+    scroll_offset = 0
+    message = None
+    author_filter = None
+
+    while True:
+        height, _ = stdscr.getmaxyx()
+        list_height = max(1, height - 3)
+        display_pull_requests = _filter_by_author(pull_requests, author_filter)
+        grouped_rows = _grouped_rows(display_pull_requests)
+        if display_pull_requests:
+            cursor = min(cursor, len(display_pull_requests) - 1)
+            selected_row = _selected_row(grouped_rows, cursor)
+            if selected_row < scroll_offset:
+                scroll_offset = selected_row
+            elif selected_row >= scroll_offset + list_height:
+                scroll_offset = selected_row - list_height + 1
+        else:
+            cursor = 0
+            scroll_offset = 0
+
+        draw_table(
+            stdscr,
+            display_pull_requests,
+            grouped_rows,
+            cursor,
+            scroll_offset,
+            message,
+            author_filter,
+            len(pull_requests),
+        )
+        message = None
+        key = stdscr.getch()
+
+        if key in (ord("q"), 27):
+            return
+        if key in (curses.KEY_UP, ord("k")) and cursor > 0:
+            cursor -= 1
+        elif (
+            key in (curses.KEY_DOWN, ord("j"))
+            and cursor < len(display_pull_requests) - 1
+        ):
+            cursor += 1
+        elif key in (curses.KEY_PPAGE, 21):
+            cursor = max(0, cursor - list_height)
+        elif key in (curses.KEY_NPAGE, 4):
+            cursor = min(
+                max(0, len(display_pull_requests) - 1), cursor + list_height
+            )
+        elif key == ord("g"):
+            cursor = 0
+        elif key == ord("G"):
+            cursor = max(0, len(display_pull_requests) - 1)
+        elif key == ord("f"):
+            author_filter = _next_author_filter(author_filter)
+            cursor = 0
+            scroll_offset = 0
+        elif key in (ord("v"), ord("\n")) and display_pull_requests:
+            if not webbrowser.open(display_pull_requests[cursor]["url"]):
+                message = " Unable to open the selected PR in a browser "
+        elif key == ord("r"):
+            try:
+                pull_requests = _with_status(
+                    stdscr,
+                    f"Refreshing open PRs from {GITHUB_HOST}...",
+                    fetch_pull_requests,
+                )
+                cursor = 0
+                scroll_offset = 0
+            except RuntimeError as error:
+                message = f" Refresh failed: {error} "
+
+
+def main():
+    try:
+        curses.wrapper(curses_main)
+    except RuntimeError as error:
+        print(f"gh-triage: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

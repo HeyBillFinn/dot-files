@@ -1161,6 +1161,24 @@ gh_close_draft_pr() {
   echo "Draft PR closed."
 }
 
+gh_convert_pr_to_draft() {
+  GH_HOST="$(gh_hostname)" gh pr ready --undo "$@"
+}
+
+gh_update_base_branch() {
+  if [ "$#" -gt 1 ]; then
+    echo "Illegal number of parameters"
+    return 1
+  fi
+  if [ "$#" -gt 0 ]; then
+    baseBranch=$1
+  else
+    baseBranch=$(default_branch)
+  fi
+
+  GH_HOST="$(gh_hostname)" gh pr edit --base "$baseBranch"
+}
+
 # Recreate the current branch's draft PR as a clean, non-draft PR.
 # Source this file from .bashrc, or copy the function into it directly.
 gh_recreate_pr() {
