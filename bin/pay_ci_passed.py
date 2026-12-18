@@ -28,6 +28,10 @@ waiting_on_logs_announced = False
 # build group itself instead of repeating the more expensive wildcard query.
 build_group_tokens_cache = {}
 
+# Cache branch discovery for a commit while the watcher is polling. A branch
+# can appear later, so don't cache an empty result.
+commit_branch_names_cache = {}
+
 # CIBot can take a long time to return an empty result for the wildcard query.
 # Bound that lookup so a missing build does not block the watcher indefinitely.
 cibot_lookup_timeout = 10
@@ -302,48 +306,266 @@ def get_git_repo():
     return repo
 
 
-def get_build_group_tokens(ref):
-    """Find build groups for a commit, independent of user and branch."""
-    repo = get_git_repo()
-    encoded_ref = quote(ref, safe="")
+def get_current_branch_name():
+    """Return the current branch name, or None when HEAD is detached."""
+    result = subprocess.run(
+        ["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    branch = result.stdout.strip()
+    return branch or None
+
+
+def get_open_pr_branches(repo):
+    """Return this user's open PR branches for repo from GitHub."""
+    print(f"[branch-discovery] Listing open PR branches for {repo} as @me")
     try:
         result = subprocess.run(
             [
-                "sc-curl",
-                "-s",
-                "--max-time", str(cibot_lookup_timeout),
-                f"cibot.corp.stripe.com/{repo}/commit/{encoded_ref}/builds?branch=%2A",
+                "gh",
+                "pr",
+                "list",
+                "--repo",
+                repo,
+                "--state",
+                "open",
+                "--author",
+                "@me",
+                "--limit",
+                "100",
+                "--json",
+                "headRefName,headRefOid,headRepository",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            timeout=cibot_lookup_timeout + 1,
+            text=True,
         )
-    except subprocess.TimeoutExpired:
-        raise BuildNotAvailableYet()
-    stdout = result.stdout.decode("utf-8")
-    if not stdout.strip():
-        raise BuildNotAvailableYet()
+    except OSError as error:
+        print(f"[branch-discovery] gh failed to start: {error}")
+        return []
+
+    if result.returncode != 0:
+        output = result.stdout.strip()
+        print(f"[branch-discovery] gh exited with {result.returncode}: {output[:500]}")
+        return []
+
     try:
-        response = json.loads(stdout)
+        pull_requests = json.loads(result.stdout)
     except json.JSONDecodeError as error:
-        if stdout.strip() == "An unexpected error occurred":
+        print(f"[branch-discovery] Could not parse gh output: {error}")
+        print(f"[branch-discovery] Raw gh output: {result.stdout[:500]!r}")
+        return []
+
+    print(f"[branch-discovery] gh returned {len(pull_requests)} open PR(s)")
+    branches = []
+    for pull_request in pull_requests:
+        if not isinstance(pull_request, dict):
+            continue
+        branch = pull_request.get("headRefName")
+        if not branch:
+            continue
+
+        # Don't use branches from a fork: they are not fetchable from this
+        # checkout's origin and their CI belongs to a different repository.
+        head_repository = pull_request.get("headRepository") or {}
+        if head_repository.get("nameWithOwner") not in (None, repo):
+            print(
+                f"[branch-discovery] Skipping fork branch {branch} "
+                f"from {head_repository.get('nameWithOwner')}"
+            )
+            continue
+
+        print(
+            f"[branch-discovery] Candidate branch={branch} "
+            f"head={pull_request.get('headRefOid')}"
+        )
+        branches.append(
+            {
+                "name": branch,
+                "head_sha": pull_request.get("headRefOid"),
+            }
+        )
+    return branches
+
+
+def branch_contains_commit(commit_sha, branch):
+    """Check branch ancestry after fetching its tip without changing HEAD."""
+    print(f"[branch-discovery] Fetching origin/{branch} to check {commit_sha}")
+    fetch = subprocess.run(
+        ["git", "fetch", "--no-tags", "--quiet", "origin", branch],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    if fetch.returncode != 0:
+        output = fetch.stdout.strip()
+        print(f"[branch-discovery] Fetch failed with {fetch.returncode}: {output[:500]}")
+        return False
+
+    ancestry = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", commit_sha, "FETCH_HEAD"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    print(
+        f"[branch-discovery] merge-base --is-ancestor returned "
+        f"{ancestry.returncode} for {commit_sha} in {branch}"
+    )
+    return ancestry.returncode == 0
+
+
+def get_branch_names_for_commit(commit_sha, repo):
+    """Find branches that contain a commit, preferring exact PR heads."""
+    cache_key = (repo, commit_sha)
+    cached = commit_branch_names_cache.get(cache_key)
+    if cached:
+        print(
+            f"[branch-discovery] Using cached branch match for {commit_sha}: "
+            f"{', '.join(cached)}"
+        )
+        return cached
+
+    print(f"[branch-discovery] Finding branches containing {commit_sha} in {repo}")
+    open_pr_branches = get_open_pr_branches(repo)
+    current_branch = get_current_branch_name()
+    print(f"[branch-discovery] Current checkout branch: {current_branch or '(detached)'}")
+    candidates = []
+    seen = set()
+
+    def add_candidate(branch, head_sha=None):
+        if branch and branch not in seen:
+            seen.add(branch)
+            candidates.append({"name": branch, "head_sha": head_sha})
+
+    # An exact PR-head match is definitive and avoids a network fetch.
+    exact_matches = []
+    for branch in open_pr_branches:
+        if branch["head_sha"] and branch["head_sha"].lower() == commit_sha.lower():
+            exact_matches.append(branch["name"])
+
+    if exact_matches:
+        print(
+            f"[branch-discovery] Exact head match(es) for {commit_sha}: "
+            f"{', '.join(exact_matches)}"
+        )
+        commit_branch_names_cache[cache_key] = exact_matches
+        return exact_matches
+
+    # Also consider the current checkout branch for commits that are not on an
+    # open PR, or when the checkout is already on the matching branch.
+    add_candidate(current_branch)
+
+    for branch in open_pr_branches:
+        add_candidate(branch["name"], branch["head_sha"])
+
+    print(
+        f"[branch-discovery] Checking candidate branch(es): "
+        f"{', '.join(branch['name'] for branch in candidates) or '(none)'}"
+    )
+
+    matching_branches = []
+    for branch in candidates:
+        if branch["head_sha"] and branch["head_sha"].lower() == commit_sha.lower():
+            matching_branches.append(branch["name"])
+        elif branch_contains_commit(commit_sha, branch["name"]):
+            matching_branches.append(branch["name"])
+
+    if matching_branches:
+        commit_branch_names_cache[cache_key] = matching_branches
+        print(
+            f"[branch-discovery] Matching branch(es) for {commit_sha}: "
+            f"{', '.join(matching_branches)}"
+        )
+    else:
+        print(f"[branch-discovery] No matching branches found for {commit_sha}")
+    return matching_branches
+
+
+def get_build_group_tokens(ref, repo=None):
+    """Find build groups for a commit by resolving its relevant branches."""
+    repo = repo or get_git_repo()
+    encoded_ref = quote(ref, safe="")
+    branches = get_branch_names_for_commit(ref, repo)
+    if not branches:
+        # Preserve the old behavior as a last resort for refs that are not
+        # associated with an open PR or a locally checked-out branch.
+        branches = [None]
+
+    build_group_tokens = []
+    for branch in branches:
+        branch_query = quote(branch, safe="") if branch else "%2A"
+        print(
+            f"[branch-discovery] Querying CIBot for {ref} on branch "
+            f"{branch or '(wildcard fallback)'}"
+        )
+        try:
+            result = subprocess.run(
+                [
+                    "sc-curl",
+                    "-s",
+                    "--max-time", str(cibot_lookup_timeout),
+                    "cibot.corp.stripe.com/"
+                    f"{repo}/commit/{encoded_ref}/build_groups?branch={branch_query}",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=cibot_lookup_timeout + 1,
+            )
+        except subprocess.TimeoutExpired:
             raise BuildNotAvailableYet()
-        print(f"Error reading build information: {error}\n\nstdout:\n{stdout}")
-        if "dial tcp: lookup cibot.corp.stripe.com: no such host" in stdout:
-            raise TransientNetworkError()
-        raise
+        stdout = result.stdout.decode("utf-8")
+        if not stdout.strip():
+            raise BuildNotAvailableYet()
+        try:
+            response = json.loads(stdout)
+        except json.JSONDecodeError as error:
+            if stdout.strip() == "An unexpected error occurred":
+                raise BuildNotAvailableYet()
+            print(f"Error reading build information: {error}\n\nstdout:\n{stdout}")
+            if "dial tcp: lookup cibot.corp.stripe.com: no such host" in stdout:
+                raise TransientNetworkError()
+            raise
 
-    builds = response.get("builds", {})
-    if not isinstance(builds, dict):
-        raise RuntimeError("CIBot returned an unexpected build response")
+        # The current endpoint returns build groups directly. Keep accepting
+        # the older commit/builds response while callers transition.
+        if "build_groups" in response:
+            build_groups = response["build_groups"]
+            if not isinstance(build_groups, list):
+                raise RuntimeError("CIBot returned an unexpected build_groups response")
+            for build_group in build_groups:
+                if (
+                    build_group
+                    and build_group.get("token")
+                    and build_group["token"] not in build_group_tokens
+                ):
+                    build_group_tokens.append(build_group["token"])
+        else:
+            builds = response.get("builds", {})
+            if not isinstance(builds, dict):
+                raise RuntimeError("CIBot returned an unexpected build response")
 
-    # The endpoint returns a map keyed by job name, with a null entry for the
-    # aggregate job. Every concrete build carries its parent build-group token.
-    return list(dict.fromkeys(
-        build["build_group"]
-        for build in builds.values()
-        if build and build.get("build_group")
-    ))
+            for build in builds.values():
+                if (
+                    build
+                    and build.get("build_group")
+                    and build["build_group"] not in build_group_tokens
+                ):
+                    build_group_tokens.append(build["build_group"])
+
+        if not build_group_tokens and response.get("status") == "PENDING":
+            raise BuildNotAvailableYet()
+
+    print(
+        f"[branch-discovery] CIBot returned {len(build_group_tokens)} "
+        f"build group(s) for {ref}"
+    )
+
+    return build_group_tokens
 
 
 def get_mergeq_submission_id(ref):
@@ -358,6 +580,28 @@ def get_mergeq_submission_id(ref):
     if match and MERGEQ_SUBMISSION_ID_RE.fullmatch(match.group(1)):
         return match.group(1)
     return None
+
+
+def parse_pull_request_url(ref):
+    """Parse a GitHub Enterprise pull-request URL into API parameters."""
+    if not isinstance(ref, str):
+        return None
+
+    parsed = urlsplit(ref)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+
+    path_parts = [part for part in parsed.path.split("/") if part]
+    if len(path_parts) < 4 or path_parts[2].lower() != "pull" or not path_parts[3].isdigit():
+        return None
+
+    return {
+        "url": ref,
+        "origin": parsed.netloc,
+        "owner": path_parts[0],
+        "repo": path_parts[1],
+        "number": int(path_parts[3]),
+    }
 
 
 def get_mergeq_submission(submission_id):
@@ -473,17 +717,11 @@ def get_mergeq_pr_submissions(origin, owner, repo, pr_number):
     return [submission for submission in submissions if isinstance(submission, dict)]
 
 
-def get_active_mergeq_submission_for_current_pr():
-    """Return the active Merge Queue submission for the current branch's PR."""
-    pr_number = get_current_pr_number()
-    if pr_number is None:
-        return None
-
-    repo = get_git_repo()
+def get_active_mergeq_submission_for_pr(pr_ref):
+    """Return the active Merge Queue submission for a pull request."""
     try:
-        owner, repo_name = repo.split("/", 1)
         submissions = get_mergeq_pr_submissions(
-            get_git_origin(), owner, repo_name, pr_number
+            pr_ref["origin"], pr_ref["owner"], pr_ref["repo"], pr_ref["number"]
         )
     except (RuntimeError, TransientNetworkError, ValueError) as error:
         if verbose:
@@ -496,6 +734,77 @@ def get_active_mergeq_submission_for_current_pr():
         if status in MERGEQ_SUBMISSION_ACTIVE_STATUSES and submission_id:
             return submission_id
     return None
+
+
+def get_active_mergeq_submission_for_current_pr():
+    """Return the active Merge Queue submission for the current branch's PR."""
+    pr_number = get_current_pr_number()
+    if pr_number is None:
+        return None
+
+    try:
+        owner, repo = get_git_repo().split("/", 1)
+        pr_ref = {
+            "origin": get_git_origin(),
+            "owner": owner,
+            "repo": repo,
+            "number": pr_number,
+        }
+    except (RuntimeError, ValueError) as error:
+        if verbose:
+            print(f"[verbose] could not determine current PR repository: {error}")
+        return None
+    return get_active_mergeq_submission_for_pr(pr_ref)
+
+
+def get_pull_request_head_sha(pr_ref):
+    """Return the head commit SHA for a pull request URL."""
+    try:
+        result = subprocess.run(
+            [
+                "gh",
+                "pr",
+                "view",
+                pr_ref["url"],
+                "--json",
+                "headRefOid",
+                "--jq",
+                ".headRefOid",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    except OSError as error:
+        raise RuntimeError(f"Could not read PR head with gh: {error}") from error
+
+    head_sha = result.stdout.strip()
+    if result.returncode != 0 or not head_sha:
+        raise RuntimeError(
+            f"Could not read the head SHA for PR {pr_ref['url']}: {head_sha or 'unknown error'}"
+        )
+    return head_sha
+
+
+def resolve_watch_ref(ref):
+    """Resolve a PR URL to its active submission or current head SHA."""
+    return resolve_watch_target(ref)[0]
+
+
+def resolve_watch_target(ref):
+    """Resolve a reference and return (watch reference, optional repository)."""
+    pr_ref = parse_pull_request_url(ref)
+    if pr_ref is None:
+        return ref, None
+
+    submission_id = get_active_mergeq_submission_for_pr(pr_ref)
+    if submission_id:
+        print(f"Watching active Merge Queue submission {submission_id}")
+        return submission_id, None
+
+    head_sha = get_pull_request_head_sha(pr_ref)
+    print(f"No active Merge Queue submission; watching PR HEAD {head_sha}")
+    return head_sha, f"{pr_ref['owner']}/{pr_ref['repo']}"
 
 
 def get_default_ref():
@@ -555,18 +864,27 @@ def handle_mergeq_submission(submission_id):
 
     jobs = []
     for build_token in seen_tokens:
-        jobs += handle_build(build_token)
+        jobs += handle_build_reference(build_token)
     return jobs
 
 
-def handle_git_sha(ref):
-    build_group_tokens = build_group_tokens_cache.get(ref)
+def handle_build_reference(ref):
+    """Watch either a build group or an individual build token."""
+    if ref.startswith("bg_"):
+        return handle_build_group(ref)
+    return handle_build(ref)
+
+
+def handle_git_sha(ref, repo=None):
+    repo = repo or get_git_repo()
+    cache_key = (repo, ref)
+    build_group_tokens = build_group_tokens_cache.get(cache_key)
     if build_group_tokens is None:
-        build_group_tokens = get_build_group_tokens(ref)
+        build_group_tokens = get_build_group_tokens(ref, repo)
         if len(build_group_tokens) == 0:
             print(f"No build groups matching {ref}")
             raise BuildNotAvailableYet()
-        build_group_tokens_cache[ref] = build_group_tokens
+        build_group_tokens_cache[cache_key] = build_group_tokens
         print(f"Found {len(build_group_tokens)} build group(s) for {ref}")
 
     all_jobs = []
@@ -621,7 +939,7 @@ def convert_build_to_job(now, raw_build):
     }
 
 
-def handle_build(ref):
+def handle_build(ref, repo=None):
     result = subprocess.run(
         ["sc-curl", "-s", f"cibot.corp.stripe.com/api/builds/{ref}"],
         stdout=subprocess.PIPE,
@@ -629,11 +947,19 @@ def handle_build(ref):
     )
     stdout = result.stdout.decode("utf-8")
     try:
-        raw_build = json.loads(stdout)["build"]
+        response = json.loads(stdout)
     except json.decoder.JSONDecodeError:
         print("error decoding stdout:")
         print(repr(stdout))
         raise
+
+    # MergeQ can publish a build token before CIBot has created the concrete
+    # build record. Treat the missing record as a normal polling state rather
+    # than crashing with KeyError while the submission enters IN_TREE_OB.
+    if not isinstance(response, dict) or not response.get("build"):
+        print(f"Build {ref} not available yet")
+        raise BuildNotAvailableYet()
+    raw_build = response["build"]
 
     if verbose:
         print(f"[verbose] build job_name: {raw_build['job_name']}")
@@ -643,7 +969,7 @@ def handle_build(ref):
         if commit_sha:
             try:
                 # Find which build group contains this build
-                for build_group_token in get_build_group_tokens(commit_sha):
+                for build_group_token in get_build_group_tokens(commit_sha, repo):
                     bg_builds_result = subprocess.run(
                         [
                             "sc-curl",
@@ -692,7 +1018,7 @@ def handle_build_group(ref):
     return jobs
 
 
-def main(ref, force_wait):
+def main(ref, force_wait, repo=None):
     global android_kmp_rebuild_triggered, android_kmp_rebuild_thread, waiting_on_logs_announced
 
     mergeq_submission_id = get_mergeq_submission_id(ref)
@@ -702,9 +1028,9 @@ def main(ref, force_wait):
         elif ref.startswith("bg_"):
             jobs = handle_build_group(ref)
         elif ref.startswith("bui_"):
-            jobs = handle_build(ref)
+            jobs = handle_build(ref, repo)
         else:
-            jobs = handle_git_sha(ref)
+            jobs = handle_git_sha(ref, repo)
     except BuildNotAvailableYet:
         print("Build not available yet")
         if mergeq_submission_id:
@@ -828,7 +1154,10 @@ def run():
         "ref",
         type=str,
         nargs="?",
-        help="Git commit hash, build token/group, or Merge Queue submission ID/URL to watch",
+        help=(
+            "Git commit hash, build token/group, Merge Queue submission ID/URL, "
+            "or pull-request URL to watch"
+        ),
     )
     parser.add_argument(
         "--force_wait", action="store_true", help="If true, forcibly waits."
@@ -859,12 +1188,13 @@ def run():
 
     if args.ref is None:
         ref = get_default_ref()
+        repo = None
     else:
-        ref = args.ref
+        ref, repo = resolve_watch_target(args.ref)
 
     while True:
         print(f"{datetime.now()} running ...")
-        result = main(ref, force_wait)
+        result = main(ref, force_wait, repo)
         if result == "mergeq_submission_not_ready":
             seconds = 30
         elif result == "build_not_available":
