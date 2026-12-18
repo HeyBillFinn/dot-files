@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Count reacjira-labeled Jira issues from the past 14 days, grouped by project."""
+
+import http.client
+import json
+import os
+import socket
+import urllib.parse
+from collections import Counter
+
+JIRA_HOST = "jira.corp.stripe.com"
+UNIX_PROXY = os.path.expanduser("~/.stripeproxy")
+COOKIE_FILE = os.path.expanduser("~/.jira.d/cookies.js")
+
+JQL = (
+    "labels = reacjira AND "
+    "created >= -14d "
+    "ORDER BY project ASC"
+)
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, unix_socket, host):
+        super().__init__(host)
+        self.unix_socket = unix_socket
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(self.unix_socket)
+
+
+def load_cookies():
+    with open(COOKIE_FILE) as f:
+        cookies = json.load(f)
+    return "; ".join(f'{c["Name"]}={c["Value"]}' for c in cookies)
+
+
+def jira_get(path):
+    conn = UnixHTTPConnection(UNIX_PROXY, JIRA_HOST)
+    conn.request("GET", path, headers={
+        "Host": JIRA_HOST,
+        "Cookie": load_cookies(),
+        "Content-Type": "application/json",
+    })
+    resp = conn.getresponse()
+    body = resp.read()
+    if resp.status != 200:
+        raise RuntimeError(f"Jira API {resp.status}: {body.decode()}")
+    return json.loads(body)
+
+
+def fetch_all():
+    counts = Counter()
+    start = 0
+    batch = 100
+    while True:
+        params = urllib.parse.urlencode({
+            "jql": JQL,
+            "startAt": start,
+            "maxResults": batch,
+            "fields": "project",
+        })
+        data = jira_get(f"/rest/api/2/search?{params}")
+        for issue in data.get("issues", []):
+            project_key = issue["fields"]["project"]["key"]
+            counts[project_key] += 1
+        if start + batch >= data.get("total", 0):
+            break
+        start += batch
+    return counts
+
+
+def main():
+    print("Fetching reacjira issues from the past 14 days...")
+    counts = fetch_all()
+    if not counts:
+        print("No matching issues found.")
+        return
+
+    total = sum(counts.values())
+    top = counts.most_common(10)
+    print(f"\n{total} issue(s) across {len(counts)} project(s). Top 10:\n")
+    key_width = max(len(k) for k, _ in top)
+    for project, count in top:
+        print(f"  {project:<{key_width}}  {count}")
+    print(f"\n  {'TOTAL':<{key_width}}  {total}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""One-off script to find open Jira tickets reported by you with descriptions > 100 characters."""
+
+import http.client
+import json
+import os
+import socket
+import urllib.parse
+
+JIRA_USER = os.environ.get("JIRA_USER", "billfinn")
+JIRA_HOST = "jira.corp.stripe.com"
+UNIX_PROXY = os.path.expanduser("~/.stripeproxy")
+COOKIE_FILE = os.path.expanduser("~/.jira.d/cookies.js")
+
+MIN_DESC_LENGTH = 100
+
+JQL = (
+    f"reporter = {JIRA_USER} AND "
+    "description is not EMPTY AND "
+    "labels = reacjira AND "
+    'status not in (Resolved, Done, "Won\'t Fix", "Won\'t Do", '
+    '"Closed", "Review Complete", "Review Passed", "Canceled") '
+    "ORDER BY updated DESC"
+)
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, unix_socket, host):
+        super().__init__(host)
+        self.unix_socket = unix_socket
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(self.unix_socket)
+
+
+def load_cookies():
+    with open(COOKIE_FILE) as f:
+        cookies = json.load(f)
+    return "; ".join(f'{c["Name"]}={c["Value"]}' for c in cookies)
+
+
+def jira_get(path):
+    conn = UnixHTTPConnection(UNIX_PROXY, JIRA_HOST)
+    conn.request("GET", path, headers={
+        "Host": JIRA_HOST,
+        "Cookie": load_cookies(),
+        "Content-Type": "application/json",
+    })
+    resp = conn.getresponse()
+    body = resp.read()
+    if resp.status != 200:
+        raise RuntimeError(f"Jira API {resp.status}: {body.decode()}")
+    return json.loads(body)
+
+
+def fetch_tickets():
+    tickets = []
+    start = 0
+    batch = 100
+    while True:
+        params = urllib.parse.urlencode({
+            "jql": JQL,
+            "startAt": start,
+            "maxResults": batch,
+            "fields": "key,summary,description,status,issuetype,assignee",
+        })
+        data = jira_get(f"/rest/api/2/search?{params}")
+        for issue in data.get("issues", []):
+            f = issue["fields"]
+            desc = f.get("description") or ""
+            if len(desc) <= MIN_DESC_LENGTH:
+                continue
+            assignee_obj = f.get("assignee")
+            assignee = assignee_obj.get("displayName", "Unassigned") if assignee_obj else "Unassigned"
+            tickets.append({
+                "key": issue["key"],
+                "summary": f.get("summary", ""),
+                "description_length": len(desc),
+                "status": f.get("status", {}).get("name", ""),
+                "type": f.get("issuetype", {}).get("name", ""),
+                "assignee": assignee,
+            })
+        if start + batch >= data.get("total", 0):
+            break
+        start += batch
+    return tickets
+
+
+def main():
+    print(f"Fetching open tickets reported by {JIRA_USER} with description > {MIN_DESC_LENGTH} chars...")
+    tickets = fetch_tickets()
+    if not tickets:
+        print("No matching tickets found.")
+        return
+
+    print(f"\n{len(tickets)} ticket(s) found:\n")
+    key_width = max(len(t["key"]) for t in tickets)
+    for t in tickets:
+        print(f"  {t['key']:<{key_width}}  [{t['status']:<12}] ({t['description_length']:>5} chars)  {t['summary']}")
+
+
+if __name__ == "__main__":
+    main()

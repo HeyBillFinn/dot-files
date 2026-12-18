@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Fetch open tickets assigned to a user and show the 3 most recent comments on each."""
+
+import http.client
+import json
+import os
+import socket
+import sys
+import textwrap
+import urllib.parse
+
+JIRA_HOST = "jira.corp.stripe.com"
+UNIX_PROXY = os.path.expanduser("~/.stripeproxy")
+COOKIE_FILE = os.path.expanduser("~/.jira.d/cookies.js")
+
+STATUS_EXCLUSION = (
+    'status not in (Done, Resolved, "Won\'t Fix", "Won\'t Do", '
+    '"Closed", "Review Complete", "Review Passed", "Canceled")'
+)
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, unix_socket, host):
+        super().__init__(host)
+        self.unix_socket = unix_socket
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(self.unix_socket)
+
+
+def load_cookies():
+    with open(COOKIE_FILE) as f:
+        cookies = json.load(f)
+    return "; ".join(f'{c["Name"]}={c["Value"]}' for c in cookies)
+
+
+def jira_get(path):
+    conn = UnixHTTPConnection(UNIX_PROXY, JIRA_HOST)
+    headers = {
+        "Host": JIRA_HOST,
+        "Cookie": load_cookies(),
+        "Content-Type": "application/json",
+    }
+    conn.request("GET", path, headers=headers)
+    resp = conn.getresponse()
+    body = resp.read()
+    if resp.status != 200:
+        raise RuntimeError(f"Jira API {resp.status}: {body.decode()}")
+    return json.loads(body)
+
+
+def fetch_tickets(username):
+    jql = f"assignee = {username} AND {STATUS_EXCLUSION} ORDER BY updated DESC"
+    params = urllib.parse.urlencode({
+        "jql": jql,
+        "maxResults": 200,
+        "fields": "key,summary,status,issuetype,updated",
+    })
+    data = jira_get(f"/rest/api/2/search?{params}")
+    tickets = []
+    for issue in data.get("issues", []):
+        f = issue["fields"]
+        tickets.append({
+            "key": issue["key"],
+            "summary": f.get("summary", ""),
+            "status": f.get("status", {}).get("name", ""),
+            "type": f.get("issuetype", {}).get("name", ""),
+            "updated": f.get("updated", "")[:10],
+        })
+    return tickets
+
+
+def fetch_comments(ticket_key, limit=3):
+    data = jira_get(f"/rest/api/2/issue/{ticket_key}/comment")
+    comments = []
+    for c in data.get("comments", []):
+        body = (c.get("body") or "").replace("\r\n", "\n").replace("\r", "\n")
+        comments.append({
+            "author": c.get("author", {}).get("displayName", "Unknown"),
+            "created": c.get("created", "")[:10],
+            "body": body,
+        })
+    return list(reversed(comments[-limit:]))
+
+
+def main():
+    username = sys.argv[1] if len(sys.argv) > 1 else "example-user-3"
+    print(f"Fetching open tickets assigned to {username}...")
+    tickets = fetch_tickets(username)
+    print(f"Found {len(tickets)} ticket(s).\n")
+
+    for ticket in tickets:
+        comments = fetch_comments(ticket["key"], limit=3)
+        if not comments:
+            continue
+
+        print(f"{'=' * 70}")
+        print(f"{ticket['key']}  [{ticket['status']}]  {ticket['summary']}")
+        print(f"  Type: {ticket['type']}  |  Updated: {ticket['updated']}")
+        print(f"  https://go/jira/{ticket['key']}")
+        print(f"  --- Last {len(comments)} comment(s) ---")
+        for c in comments:
+            print(f"  {c['author']}  ({c['created']})")
+            for line in c["body"].split("\n")[:6]:
+                wrapped = textwrap.shorten(line, width=100, placeholder="...")
+                if wrapped:
+                    print(f"    {wrapped}")
+            if c["body"].count("\n") > 6:
+                print("    ...")
+            print()
+        print()
+
+
+if __name__ == "__main__":
+    main()
