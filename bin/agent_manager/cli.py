@@ -4,20 +4,24 @@ import logging
 import os
 import plistlib
 import signal
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
 
 from .codex import Codex
 from .engine import CADENCE, Engine
+from .inbox import Inbox
+from .inbox_store import Tasks
 from .providers import CodeReview, Error, GitHub, binary, pr_key
 from .standalone import Standalone, title_for
 from .store import ROOT, Store
 from .tmux import Tmux
-from .tui import details, poll, ui
+from .tui import details, poll, task_details, ui
 from .workspace import HeadChanged, Workspace
 
 LABEL = "com.stripe.personal.agent-manager"
+SCANNER_VERSION = "inbox-19"
 DOMAIN = f"gui/{os.getuid()}"
 SCRIPT = Path(__file__).resolve().parent.parent / "agent-manager"
 
@@ -49,7 +53,7 @@ def install(store, user, dest):
     for directory in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
         if directory not in paths:
             paths.append(directory)
-    env = {"PATH": ":".join(paths), "GIT_TERMINAL_PROMPT": "0"}
+    env = {"PATH": ":".join(paths), "GIT_TERMINAL_PROMPT": "0", "AGENT_MANAGER_SCANNER": SCANNER_VERSION}
     for name in ("TMUX_TMPDIR", "CODEX_HOME"):
         if os.environ.get(name):
             env[name] = os.environ[name]
@@ -82,6 +86,12 @@ def ensure_scanner(store, user):
                 raise Error("LaunchAgent configuration has no state directory")
             if program[3:4] != [str(store.home)]:
                 raise Error("LaunchAgent uses a different state directory")
+            if config.get("EnvironmentVariables", {}).get("AGENT_MANAGER_SCANNER") != SCANNER_VERSION:
+                if launchctl("print", f"{DOMAIN}/{LABEL}", check=False).returncode == 0:
+                    launchctl("bootout", DOMAIN, str(dest))
+                dest.unlink()
+                install(store, user, dest)
+                return dest
             if launchctl("print", f"{DOMAIN}/{LABEL}", check=False).returncode:
                 launchctl("bootstrap", DOMAIN, str(dest))
     return dest
@@ -108,7 +118,7 @@ def parser():
     mode.add_argument("--repo", type=Path, help="use this local checkout instead of choosing one")
     mode.add_argument("--scratch", action="store_true", help="use a private directory without a Git worktree")
     new.add_argument("--no-open", action="store_true", help="create the workspace without opening Codex")
-    rename = cmds.add_parser("rename", help="rename a standalone session")
+    rename = cmds.add_parser("rename", help="change the title shown for a session in Agent Manager")
     rename.add_argument("session")
     rename.add_argument("name")
     cmds.add_parser("edit", help="prepare an editable worktree for a PR conversation").add_argument("pr")
@@ -128,13 +138,20 @@ def main(argv=None):
         return dispatch(args)
     except KeyboardInterrupt:
         return 130
+    except sqlite3.DatabaseError as exc:
+        path = args.state.expanduser().absolute() / "agent-manager.sqlite3"
+        print(f"agent-manager: Could not read or update {path}: {exc}", file=sys.stderr)
+        if (getattr(exc, "sqlite_errorname", "").startswith(("SQLITE_CORRUPT", "SQLITE_NOTADB"))
+                or "malformed" in str(exc) or "file is not a database" in str(exc)):
+            print("Keep the state directory and any SQLite sidecar files for recovery.", file=sys.stderr)
+        return 1
     except (Error, OSError, ValueError) as exc:
         print(f"agent-manager: {exc}", file=sys.stderr)
         return 1
 
 
 def binaries():
-    for name in ("git", "gh", "sc-curl", "tmux", "codex"):
+    for name in ("git", "gh", "sc-curl", "codex", "tmux"):
         binary(name)
 
 
@@ -168,7 +185,7 @@ def dispatch(args):
     cmd = args.command
     if cmd == "doctor":
         binaries()
-        print("Git, GitHub CLI, sc-curl, tmux, and Codex found")
+        print("Git, GitHub CLI, sc-curl, Codex, and tmux found")
         return 0
     if cmd == "uninstall":
         dest = launch_path()
@@ -185,12 +202,17 @@ def dispatch(args):
         return 0
 
     store = Store(args.state)
+    tasks = Tasks(store)
     workspace = Workspace(store.home)
     if cmd == "show":
         if args.target.startswith("session-"):
-            row = store.session(args.target)
-            print(f"{row['title']}\nSession: {row['key']}\nWorkspace: {row['cwd']}\n"
-                  f"Codex thread: {row['thread'] or 'not started'}")
+            title = store.session_title(args.target)
+            if row := tasks.get(args.target):
+                print("\n".join(block.text for block in task_details(row, title=title)))
+            else:
+                row = store.session(args.target)
+                print(f"{title or row['title']}\nSession: {row['key']}\nWorkspace: {row['cwd']}\n"
+                      f"Codex thread: {row['thread'] or 'not started'}")
             return 0
         row = store.one(pr_key(args.target))
         if not row:
@@ -199,22 +221,37 @@ def dispatch(args):
         return 0
     if cmd == "sessions":
         closed = store.closed_sessions()
+        titles = store.session_titles()
         for row in store.sessions():
             if row["key"] not in closed:
-                print(f"{row['key']}\t{row['title']}\t{row['cwd']}")
+                print(f"{row['key']}\t{titles.get(row['key'], row['title'])}\t{row['cwd']}")
+        for row in tasks.rows():
+            if not row.get("archived_at"):
+                print(f"{row['key']}\t{titles.get(row['key'], row['title'])}\t{row.get('cwd') or row['status']}")
         return 0
     if cmd == "rename":
-        store.rename_session(args.session, title_for(args.name))
+        title = title_for(args.name)
+        if not tasks.get(args.session):
+            store.session(args.session)  # Validate older standalone session IDs too.
+        store.set_session_title(args.session, title)
         return 0
     if cmd == "status":
         tmux = Tmux(store.home)
-        sessions = tmux.sessions()
+        try:
+            sessions = tmux.sessions()
+        except Error:
+            sessions = {}
         closed = store.closed_sessions()
         for queue in CADENCE:
             rows = [row for row in store.rows(queue) if row["key"] not in closed]
-            warm = sum(tmux.name(row["key"]) in sessions for row in rows)
+            linked = {row["pr_key"] for row in tasks.rows() if row.get("phase") == "live"
+                      and not row.get("archived_at") and tmux.name(row.get("pane_key") or row["key"]) in sessions}
+            warm = sum(tmux.name(row["key"]) in sessions or row["key"] in linked for row in rows)
             errors = sum(bool(row["chat_error"]) for row in rows)
             print(f"{queue}: {warm}/{len(rows)} warm, {errors} errors · {poll(store, queue)}")
+        print(f"Quick: {store.setting('quick:ready', 0)}/5 ready")
+        if error := store.setting("quick:error"):
+            print(error)
         return 0
     if cmd == "scan" and not args.foreground:
         for queue in CADENCE if args.queue == "all" else [args.queue]:
@@ -236,13 +273,25 @@ def dispatch(args):
         providers = GitHub(), CodeReview()
     else:
         providers = None, None
-    engine = Engine(store, *providers, Codex(), tmux, user)
+    engine = Engine(store, *providers, Codex(), tmux, user, tasks=tasks)
     standalone = Standalone(store, engine.codex, tmux)
+    inbox = Inbox(engine, tasks)
+
+    def open_inbox(initial=None):
+        scanner_error = ""
+        if store.home == ROOT:
+            try:
+                ensure_scanner(store, user)
+            except (Error, OSError, ValueError) as exc:
+                scanner_error = str(exc)
+        ui(store, workspace, tmux, engine, standalone, tasks=tasks, inbox=inbox,
+           scanner_error=scanner_error, initial=initial)
+
     if cmd == "serve":
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
         signal.signal(signal.SIGTERM, lambda *_: engine.stop.set())
         signal.signal(signal.SIGINT, lambda *_: engine.stop.set())
-        engine.serve()
+        engine.serve(inbox)
     elif cmd == "scan":
         with store.lock("service"):
             ok = True
@@ -251,11 +300,6 @@ def dispatch(args):
                 print(f"{queue}: {len(store.rows(queue))} PRs · {poll(store, queue)}")
                 ok = ok and scanned
             return 0 if ok else 1
-    elif cmd == "open":
-        if args.target.startswith("session-"):
-            standalone.attach(args.target)
-        else:
-            engine.attach(pr_key(args.target))
     elif cmd == "_prepare-session":
         standalone.run_queued(args.session)
     elif cmd == "new":
@@ -267,21 +311,37 @@ def dispatch(args):
                 return 0
             if not prompt.strip():
                 return 0
-        key = standalone.create(name=args.name, repo=args.repo, prompt=prompt, scratch=args.scratch)
-        print(key, flush=True)
-        if not args.no_open:
-            standalone.attach(key)
+        if prompt and not args.repo:
+            title = title_for(args.name) if args.name else None
+            key = tasks.create("quick", prompt=prompt)
+            if title:
+                tasks.patch(key, title=title)
+            print(key, flush=True)
+            if not args.no_open:
+                open_inbox(key)
+        else:
+            if args.repo and args.repo.expanduser().resolve() == Path.home() / "stripe" / "mint":
+                raise Error("Use m in the inbox for a Mint Minion, or Enter on an authored Mint PR")
+            key = standalone.create(name=args.name, repo=args.repo, prompt=prompt, scratch=args.scratch)
+            print(key, flush=True)
+            if not args.no_open:
+                standalone.attach(key)
     elif cmd == "edit":
-        path, running = engine.enable_edit(pr_key(args.pr))
-        print(f"Worktree: {path}")
-        if running:
-            print("Exit the running Codex chat and reopen it to use the worktree.")
+        key = pr_key(args.pr)
+        row = store.one(key)
+        if not row or not row["mine"]:
+            raise Error("Only open authored PRs in the inbox can have editing sessions")
+        existing = next((task for task in tasks.rows() if task["pr_key"] == key
+                         and task["kind"] in ("android", "edit") and not task.get("archived_at")), None)
+        print(existing["key"] if existing else tasks.create("edit", pr=key, title=row["title"]))
     else:
-        scanner_error = ""
-        if store.home == ROOT:
-            try:
-                ensure_scanner(store, user)
-            except (Error, OSError, ValueError) as exc:
-                scanner_error = str(exc)
-        ui(store, workspace, tmux, engine, standalone, scanner_error=scanner_error)
+        initial = None
+        if cmd == "open":
+            initial = args.target if args.target.startswith("session-") else pr_key(args.target)
+            if initial.startswith("session-"):
+                if not tasks.get(initial):
+                    store.session(initial)
+            elif not store.one(initial):
+                raise Error("PR was not found in the inbox")
+        open_inbox(initial)
     return 0

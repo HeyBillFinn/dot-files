@@ -6,6 +6,7 @@ import shlex
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,11 +17,12 @@ from agent_manager import cli
 from agent_manager.cli import main
 from agent_manager.codex import Codex, session_times
 from agent_manager.engine import Engine, RETENTION
+from agent_manager.inbox_store import Tasks
 from agent_manager.providers import Error, pr_key
 from agent_manager.standalone import Standalone
 from agent_manager.store import CLOSE_GRACE, Store
 from agent_manager.tmux import Tmux, pane_status
-from agent_manager.tui import agent_state, filter_rows, inbox_rows, row_columns
+from agent_manager.tui import Chat, Entry, agent_state, build_entries, match_entry, table_values
 from agent_manager.workspace import Workspace, git, pinned_ref, pull_ref
 
 MINE = "stripe-internal/example#42"
@@ -132,21 +134,36 @@ class ChatActivityTest(unittest.TestCase):
 
 class InboxFilterTest(unittest.TestCase):
     def test_filter_matches_pr_identity_author_and_standalone_repos(self):
-        review = {"key": "stripe-internal/android#27909", "pr": {"author": "reviewer"}, "title": "Fix login"}
-        authored = {"key": "stripe-internal/mint#3000777", "pr": {"author": "billfinn"}, "title": "Fix a receipt"}
-        standalone = {"key": "session-demo", "cwd": "/tmp/example", "repo": "/stripe/android",
-                      "title": "Plan the release", "created_at": 120}
+        review = Entry("stripe-internal/android#27909", "Fix login", {"pr": {"author": "reviewer"}})
+        authored = Entry("stripe-internal/mint#3000777", "Fix a receipt", {"pr": {"author": "billfinn"}})
+        data = {"key": "session-demo", "cwd": "/tmp/example", "repo": "/stripe/android",
+                "title": "Plan the release", "created_at": 120}
+        standalone = Entry(data["key"], data["title"], chats=[Chat(data, "Ready", 120, legacy=True)])
         rows = [review, authored, standalone]
         for query, expected in (("27909", [review]), ("#27909", [review]), ("@REVIEWER", [review]),
                                 ("android reviewer", [review]), ("AnDrOiD", [review, standalone]),
                                 ("mint billfinn", [authored]), ("android billfinn", [])):
-            self.assertEqual(filter_rows(rows, query), expected)
+            self.assertEqual([entry for entry in rows if match_entry(entry, query)], expected)
         now = datetime.fromtimestamp(180, timezone.utc)
-        self.assertEqual(row_columns(standalone, "starting", None, now)[1], "Created 1m ago")
-        self.assertEqual(row_columns(standalone, "ready", 170, now)[1], "Chat just now")
+        self.assertEqual(table_values(standalone, "sessions", now)[3], "1m ago")
+        standalone.chat.at = 170
+        self.assertEqual(table_values(standalone, "sessions", now)[3], "just now")
 
 
 class TmuxShortcutTest(unittest.TestCase):
+    def test_attach_switches_clients_when_already_inside_tmux(self):
+        tmux = Tmux("/tmp/agent-manager-test", executable="tmux")
+        key = "session-" + "7" * 32
+        target = "=" + tmux.name(key)
+        with (patch.dict("os.environ", {"TMUX": "/tmp/tmux-test/socket,1,0"}, clear=True),
+              patch.object(tmux, "call", return_value=CompletedProcess([], 0)) as call):
+            tmux.attach(key)
+        call.assert_called_once_with("switch-client", "-t", target, live=True)
+        with (patch.dict("os.environ", {}, clear=True),
+              patch.object(tmux, "call", return_value=CompletedProcess([], 0)) as call):
+            tmux.attach(key)
+        call.assert_called_once_with("attach-session", "-t", target, live=True)
+
     def test_visible_modal_requires_attention_but_chat_text_does_not(self):
         approval = ("Would you like to run the following command?\n"
                     "› 1. Yes, proceed\n  2. No, and tell Codex what to do differently\n"
@@ -158,6 +175,51 @@ class TmuxShortcutTest(unittest.TestCase):
         self.assertEqual(agent_state({"thread": THREAD}, True, "waiting", True, False), "waiting")
         self.assertEqual(agent_state({"thread": THREAD}, True, None, True, False), "working")
         self.assertEqual(agent_state({"thread": THREAD}, False, None, True, False), "saved")
+
+    def test_worktree_exit_checks_the_prompt_before_sending_a_second_key(self):
+        tmux = Tmux("/tmp/agent-manager-test")
+        name = tmux.name("session-" + "7" * 32)
+        for footer, second_key in (("⌃c again to quit", "C-c"), ("? for shortcuts", "C-d")):
+            with self.subTest(footer=footer):
+                frames = iter(("› unsent draft\n  model · Ready · Context used\n",
+                               f"› Ask Codex to do anything\n  {footer}\n"))
+
+                def result(*args):
+                    outputs = {"list-panes": f"123\t%4\t{name}\n",
+                               "display-message": f"{name}\t123\tcodex\t0\t0\t0\t0\t1\n",
+                               "if-shell": "sent\n"}
+                    return CompletedProcess(args, 0, next(frames) if args[0] == "capture-pane" else outputs[args[0]], "")
+
+                with patch.object(tmux, "call", side_effect=result) as call:
+                    tmux.request_codex_exit({123, 124}, threading.Event())
+                sent = [entry.args for entry in call.call_args_list if entry.args[0] == "if-shell"]
+                self.assertEqual(len(sent), 2)
+                for args, key in zip(sent, ("C-c", second_key)):
+                    self.assertIn("#{==:#{session_attached},0}", args[-2])
+                    self.assertIn("#{==:#{pane_pid},123}", args[-2])
+                    self.assertTrue(args[-1].startswith(f"send-keys -t %4 {key}"))
+                    self.assertNotIn("Enter", args[-1])
+
+    def test_worktree_exit_guards_against_other_processes_and_nonidle_panes(self):
+        tmux = Tmux("/tmp/agent-manager-test")
+        name = tmux.name("session-" + "7" * 32)
+        idle = "› Ask Codex to do anything\n  ? for shortcuts\n"
+        for session, command, attached, screen, error in (
+            ("unmanaged", "codex", 0, idle, "identify"),
+            (name, "vim", 0, idle, "foreground"),
+            (name, "codex", 1, idle, "attached"),
+            (name, "codex", 0, "• Working (esc to interrupt)\n" + idle, "idle prompt"),
+            (name, "codex", 0, "› Ask Codex to do anything\nStarting · Context 0% used\n? for shortcuts", "idle prompt"),
+            (name, "codex", 0, "› 1. Yes, proceed\nPress enter to confirm · esc to cancel", "idle prompt"),
+        ):
+            with self.subTest(error=error):
+                outputs = {"list-panes": f"123\t%4\t{session}\n",
+                           "display-message": f"{session}\t123\t{command}\t{attached}\t0\t0\t0\t1\n",
+                           "capture-pane": screen}
+                with (patch.object(tmux, "call", side_effect=lambda *args: CompletedProcess(
+                        args, 0, outputs[args[0]], "")),
+                      self.assertRaisesRegex(Error, error)):
+                    tmux.request_codex_exit({123}, threading.Event())
 
     def test_adds_lowercase_shortcut_without_replacing_existing_uppercase_binding(self):
         tmux = Tmux("/tmp/agent-manager-test", executable="tmux")
@@ -204,6 +266,9 @@ class CIBot:
     def assigned(self):
         return self.rows
 
+    def checks(self, key, pr):
+        return {"owner_passed": False, "owner_status": "Pending", "outstanding": {}}
+
     def failures(self, key, pr):
         return {"status": "failed", "head": pr["head"]}
 
@@ -227,6 +292,9 @@ class FakeTmux:
 
     def sessions(self):
         return self.panes.copy()
+
+    def pane_states(self):
+        return {}
 
     def close_detached(self, key):
         self.panes.pop(key)
@@ -292,6 +360,114 @@ class EngineTest(unittest.TestCase):
         self.gh, self.ci, self.codex, self.tmux = GitHub(), CIBot(), FakeCodex(), FakeTmux()
         self.engine = Engine(self.store, self.gh, self.ci, self.codex, self.tmux, "billfinn")
         self.ws = self.engine.workspace = FakeWorkspace(self.store.home)
+
+    def test_merged_authored_pr_is_verified_directly_and_its_chats_are_kept(self):
+        tasks = self.engine.tasks = Tasks(self.store)
+        self.assertTrue(self.engine.scan("mine"))
+        self.assertTrue(self.engine.scan("assigned"))
+        self.engine.prepare(MINE)
+        edit = tasks.create("edit", pr=MINE, title="Edit")
+        tasks.patch(edit, thread=THREAD, phase="live")
+        self.gh.mine_rows.pop(MINE)
+        self.ci.rows.pop(MINE)
+        self.assertTrue(self.engine.scan("assigned"))
+        self.assertEqual(self.store.one(MINE)["pr"]["state"], "open")
+        self.assertIn(MINE, [entry.key for entry in build_entries(self.store, tasks, self.tmux, self.ws, "sessions")])
+        previous = self.gh.pr
+
+        def merged(key):
+            meta = previous(key)
+            return dict(meta, state="merged", merged_at="2026-12-10T23:14:31Z") if key == MINE else meta
+
+        with patch.object(self.gh, "pr", side_effect=merged) as query:
+            self.assertTrue(self.engine.scan("mine"))
+            query.assert_any_call(MINE)
+        self.assertNotIn(MINE, [entry.key for entry in build_entries(self.store, tasks, self.tmux, self.ws, "sessions")])
+        archived, = build_entries(self.store, tasks, self.tmux, self.ws, "archived")
+        self.assertEqual(archived.key, MINE)
+        self.assertEqual({chat.key for chat in archived.chats}, {MINE, edit})
+        self.assertTrue(all(chat.merged_archive for chat in archived.chats))
+        self.assertIsNone(self.store.closure(MINE))
+        self.assertIsNone(tasks.get(edit).get("archived_at"))
+        self.store.set("keep-merged:" + edit, True)
+        restored = next(row for row in build_entries(self.store, tasks, self.tmux, self.ws, "sessions") if row.key == MINE)
+        self.assertEqual([chat.key for chat in restored.chats], [edit])
+
+    def test_assignment_scan_archives_reviews_and_reopens_only_auto_archives(self):
+        tasks = self.engine.tasks = Tasks(self.store)
+        self.assertTrue(self.engine.scan("mine"))
+        self.assertTrue(self.engine.scan("assigned"))
+        review = tasks.create("review", pr=REVIEW, title="Review")
+        edit = tasks.create("edit", pr=MINE, title="Edit")
+        tasks.patch(review, thread=THREAD, phase="live", seeded=True)
+        self.tmux.panes[review] = False
+        with patch.object(self.ci, "assigned", side_effect=Error("CIBot unavailable")):
+            self.assertFalse(self.engine.scan("assigned"))
+        self.assertIsNone(tasks.get(review).get("archived_at"))
+
+        assignment = self.ci.rows.pop(REVIEW)
+        self.assertTrue(self.engine.scan("assigned"))
+        archived_at = tasks.get(review)["archived_at"]
+        self.assertTrue(self.tmux.has(review))
+        self.assertIsNone(tasks.get(edit).get("archived_at"))
+        entries = build_entries(self.store, tasks, self.tmux, self.ws, "archived")
+        self.assertEqual([entry.chat.key for entry in entries], [review])
+        self.assertTrue(self.engine.scan("assigned"))
+        self.assertEqual(tasks.get(review)["archived_at"], archived_at)
+        tasks.archive(review, False)
+        self.assertTrue(self.engine.scan("assigned"))
+        self.assertIsNone(tasks.get(review)["archived_at"])
+
+        self.ci.rows[REVIEW] = assignment
+        self.assertTrue(self.engine.scan("assigned"))
+        self.ci.rows.pop(REVIEW)
+        self.assertTrue(self.engine.scan("assigned"))
+        self.assertIsNotNone(tasks.get(review)["archived_at"])
+        self.ci.rows[REVIEW] = assignment
+        self.assertTrue(self.engine.scan("assigned"))
+        reopened = tasks.get(review)
+        self.assertIsNone(reopened["archived_at"])
+        self.assertEqual(reopened["thread"], THREAD)
+        self.assertEqual(reopened["phase"], "queued")
+        tasks.archive(review)
+        self.ci.rows.pop(REVIEW)
+        self.assertTrue(self.engine.scan("assigned"))
+        self.ci.rows[REVIEW] = assignment
+        self.assertTrue(self.engine.scan("assigned"))
+        self.assertIsNotNone(tasks.get(review)["archived_at"])
+
+    def test_unassigned_legacy_review_can_be_restored_and_collected(self):
+        self.engine.workspace = Workspace(self.store.home)
+        self.assertTrue(self.engine.scan("mine"))
+        self.assertTrue(self.engine.scan("assigned"))
+        self.engine.prepare(REVIEW)
+        assignment = self.ci.rows.pop(REVIEW)
+        self.assertTrue(self.engine.scan("assigned"))
+        closed_at = self.store.closure(REVIEW)["closed_at"]
+        self.engine.collect_closed(now=closed_at + CLOSE_GRACE - 1)
+        self.assertTrue(self.tmux.has(REVIEW))
+        self.store.unclose_session(REVIEW)
+        self.assertTrue(self.engine.scan("assigned"))
+        self.assertIsNone(self.store.closure(REVIEW))
+
+        self.ci.rows[REVIEW] = assignment
+        self.assertTrue(self.engine.scan("assigned"))
+        self.ci.rows.pop(REVIEW)
+        self.assertTrue(self.engine.scan("assigned"))
+        deadline = self.store.closure(REVIEW)["closed_at"] + CLOSE_GRACE
+        draft = self.store.review_dir(REVIEW) / "draft.txt"
+        draft.write_text("review notes")
+        self.engine.collect_closed(now=deadline)
+        self.assertEqual(draft.read_text(), "review notes")
+        self.assertIn("has files", self.store.closure(REVIEW)["cleanup_error"])
+        draft.unlink()
+        self.engine.collect_closed(now=deadline)
+        self.assertFalse(self.tmux.has(REVIEW))
+        self.assertFalse(self.codex.deleted)
+        self.assertIsNone(self.store.closure(REVIEW))
+        self.ci.rows[REVIEW] = assignment
+        self.assertTrue(self.engine.scan("assigned"))
+        self.assertIsNotNone(self.store.one(REVIEW)["assigned"])
 
     def test_review_uses_writable_scratch_without_fetching_or_checking_out_repo(self):
         self.assertTrue(self.engine.scan("mine"))
@@ -396,11 +572,15 @@ class EngineTest(unittest.TestCase):
         self.engine.prepare(REVIEW)
         self.assertEqual(self.store.toggle_approvals_reviewer(REVIEW), "user")
         self.store.close_session(REVIEW, now=20)
-        closed = self.store.closed_sessions()
+        tasks = Tasks(self.store)
+
+        def keys(view):
+            return [row.key for row in build_entries(self.store, tasks, self.tmux, self.ws, view)]
+
         self.assertTrue(self.tmux.has(REVIEW))
-        for view in ("sessions", "all", "assigned", "mine"):
-            self.assertEqual(inbox_rows(self.store, view, closed), [])
-        self.assertEqual([r["key"] for r in inbox_rows(self.store, "closed", closed)], [REVIEW])
+        for view in ("sessions", "assigned", "mine"):
+            self.assertEqual(keys(view), [])
+        self.assertEqual(keys("archived"), [REVIEW])
         with self.assertRaisesRegex(Error, "press u"):
             self.engine.attach(REVIEW)
         self.engine.collect_closed(now=20 + CLOSE_GRACE - 1)
@@ -408,8 +588,7 @@ class EngineTest(unittest.TestCase):
         self.assertFalse(self.codex.deleted)
 
         self.store.unclose_session(REVIEW, now=20 + CLOSE_GRACE - 1)
-        self.assertEqual([r["key"] for r in inbox_rows(self.store, "sessions", self.store.closed_sessions())],
-                         [REVIEW])
+        self.assertEqual(keys("sessions"), [REVIEW])
         self.engine.attach(REVIEW)
         self.assertEqual(len(self.tmux.launches), 1)
         self.tmux.panes.clear()

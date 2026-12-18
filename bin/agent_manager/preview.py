@@ -170,12 +170,15 @@ def draw(win, y, spans):
         x += sum(map(cells, span.text))
 
 
-def preview(win, blocks, *, up, down, back):
+def preview(win, blocks, *, up, down, back, actions="Esc/Enter back", update=None):
     styles = palette(colors=True)
     offset, previous_width = 0, None
-    win.timeout(-1)
+    win.timeout(200 if update else -1)
     try:
         while True:
+            if update and (loaded := update()) is not None:
+                blocks, update, previous_width = loaded, None, None
+                win.timeout(-1)
             height, width = win.getmaxyx()
             width = max(1, width - 1)
             if previous_width != width:
@@ -187,12 +190,12 @@ def preview(win, blocks, *, up, down, back):
             win.erase()
             for y, row in enumerate(rows[offset:offset + room]):
                 draw(win, y, row)
-            footer = f"{offset + 1}–{min(offset + room, len(rows))}/{len(rows)} · ↑/↓ scroll · Space page · Home/End · Esc/Enter back"
+            footer = f"{offset + 1}–{min(offset + room, len(rows))}/{len(rows)} · {actions} · ↑/↓ scroll · Space page · Home/End"
             draw(win, height - 1, [Span(footer[:width], curses.A_REVERSE)])
             win.refresh()
             key = win.getch()
             if key in back:
-                return
+                return key
             if key in up:
                 offset -= 1
             elif key in down:

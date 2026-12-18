@@ -1,4 +1,4 @@
-"""Read-only GitHub and CIBot providers."""
+"""GitHub and CIBot providers."""
 import hashlib
 import json
 import re
@@ -10,6 +10,26 @@ HOST = "git.corp.stripe.com"
 REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\Z")
+# Merge Queue's active submission statuses, plus INIT from the public API.
+ACTIVE_MERGE_SUBMISSIONS = {
+    "INIT", "QUEUED", "QUEUED_OB", "IN_BUILD_QUEUE_OB", "IN_TREE_OB", "TESTING_CHANGE",
+    "TESTS_SUCCEEDED", "QUEUED_MERGE", "BYPASS", "REPLICATION_PREPARE", "REPLICATION_PROCEED",
+}
+
+PR_QUERY = """
+query PullRequest($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      headRefOid baseRefOid headRefName baseRefName
+      headRepository { nameWithOwner }
+      title body state author { login } isDraft updatedAt createdAt mergedAt
+      reviewDecision
+      latestOpinionatedReviews(last: 50) { nodes { state } }
+      commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
+    }
+  }
+}
+"""
 
 
 class Error(RuntimeError):
@@ -28,10 +48,10 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def run(argv, *, data=None, cwd=None, timeout=40):
+def run(argv, *, data=None, cwd=None, timeout=40, env=None, pass_fds=()):
     try:
         result = subprocess.run(argv, input=data, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, cwd=cwd, timeout=timeout)
+                                stderr=subprocess.PIPE, cwd=cwd, timeout=timeout, env=env, pass_fds=pass_fds)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise Error(f"{Path(argv[0]).name}: {exc}") from exc
     if result.returncode:
@@ -82,17 +102,37 @@ class GitHub:
                     result[canonical(repo, row["number"])] = row["title"]
         return result
 
+    def assign_self(self, target):
+        key = pr_key(target.strip())
+        run([self.gh, "pr", "edit", pr_url(key), "--add-assignee", "@me"], timeout=30)
+        return key
+
     def pr(self, key):
         repo, number = split(key)
-        row = self.get(f"repos/{repo}/pulls/{number}")
-        head, base = row["head"], row["base"]
-        if not SHA.fullmatch(head["sha"]) or not SHA.fullmatch(base["sha"]):
+        owner, name = repo.split("/")
+        request = dict(query=PR_QUERY, variables=dict(owner=owner, repo=name, number=number))
+        result = parse_json(run([self.gh, "api", "graphql", "--hostname", HOST, "--input", "-"],
+                                data=json.dumps(request).encode()))
+        row = (((result.get("data") or {}).get("repository") or {}).get("pullRequest"))
+        if not row:
+            raise Error(f"GitHub did not return PR metadata for {key}")
+        head, base = row["headRefOid"], row["baseRefOid"]
+        if not SHA.fullmatch(head) or not SHA.fullmatch(base):
             raise Error("GitHub returned an invalid PR commit")
-        return {"head": head["sha"], "base": base["sha"], "branch": head["ref"],
-                "base_branch": base["ref"], "head_repo": (head.get("repo") or {}).get("full_name"),
-                "title": row["title"], "body": row.get("body") or "", "state": row["state"],
-                "author": row["user"]["login"], "draft": row.get("draft", False),
-                "updated_at": row.get("updated_at"), "created_at": row.get("created_at")}
+        decision = row.get("reviewDecision")
+        if decision is None:
+            # GitHub has no aggregate when review requirements aren't configured.
+            votes = {node["state"] for node in (row.get("latestOpinionatedReviews") or {}).get("nodes", []) if node}
+            decision = next((state for state in ("CHANGES_REQUESTED", "APPROVED") if state in votes),
+                            "REVIEW_REQUIRED")
+        commit = next((node["commit"] for node in (row.get("commits") or {}).get("nodes", [])
+                       if node and node.get("commit") and node["commit"].get("oid") == head), {})
+        return {"head": head, "base": base, "branch": row["headRefName"],
+                "base_branch": row["baseRefName"], "head_repo": (row.get("headRepository") or {}).get("nameWithOwner"),
+                "title": row["title"], "body": row.get("body") or "", "state": row["state"].lower(),
+                "author": (row.get("author") or {}).get("login", ""), "draft": row["isDraft"],
+                "review_decision": decision, "check_rollup": (commit.get("statusCheckRollup") or {}).get("state"),
+                "updated_at": row.get("updatedAt"), "created_at": row.get("createdAt"), "merged_at": row.get("mergedAt")}
 
     def diff(self, key):
         repo, number = split(key)
@@ -157,10 +197,15 @@ class CodeReview:
     def assigned(self):
         response = parse_json(run([self.command, "-fsS", "--max-time", "30",
                                    "https://cibot.corp.stripe.com/api/user/pulls_to_review"]))
+        rows = response.get("prs_to_review") if isinstance(response, dict) else None
+        if not isinstance(rows, list) or any(
+                not isinstance(row, dict) or not isinstance(row.get("origin"), str) or not row["origin"]
+                for row in rows):
+            raise Error("CIBot did not return an assignment list")
         return {canonical(row["repo"], row["pr_num"]): {
                     "head": row.get("head_commit_id"), "assigned_at": row.get("reviewer_assigned_at"),
                     "title": row.get("title", "")}
-                for row in response["prs_to_review"] if row.get("origin") == HOST}
+                for row in rows if row["origin"] == HOST}
 
 
 
@@ -173,6 +218,66 @@ class CodeReview:
         if not isinstance(result, dict):
             raise Error("CIBot returned an unexpected response")
         return result
+
+    def checks(self, key, pr):
+        repo, number = split(key)
+        result = self.get(f"/api/{HOST}/{repo}/pull/{number}")
+        metadata, runs = result.get("pull_request"), result.get("check_runs")
+        if not isinstance(metadata, dict) or not isinstance(runs, list):
+            raise Error("CIBot did not return PR checks")
+        if (metadata.get("head_commit_id") != pr["head"] or metadata.get("state") != "open"
+                or metadata.get("base_branch") != pr["base_branch"]):
+            raise Error("CIBot checks are for a different PR revision")
+
+        latest = {}
+        for run in runs:  # CIBot returns all attempts newest first.
+            if not isinstance(run, dict) or not isinstance(run.get("name"), str) or run.get("commit_id") != pr["head"]:
+                raise Error("CIBot returned a check without a name or for a different commit")
+            check = run.get("check_details")
+            if not isinstance(check, dict) or not isinstance(check.get("status"), str):
+                raise Error("CIBot returned a check without a status")
+            latest.setdefault(run["name"], (check["status"], check.get("conclusion")))
+
+        owner_check = "codeowner-approval-v2"
+        if owner_check in latest:
+            state, conclusion = latest.pop(owner_check)
+            owner_passed = (state, conclusion) == ("completed", "success")
+            owner_status = "Approved" if owner_passed else (conclusion or state).replace("_", " ").capitalize()
+        else:
+            # Older repositories publish a commit status instead of a CIBot check run.
+            owners = self.get(f"/api/pulls/{HOST}/{repo}/{number}/code_owners_reviews")
+            summary = owners.get("summary")
+            if owners.get("head_sha") != pr["head"] or not isinstance(summary, dict):
+                raise Error("CIBot did not return code owner approval for the current commit")
+            owner_status = summary.get("status") or "Unknown"
+            owner_passed = owner_status in ("Approved", "Superuser Approved", "Approved by a Stripe", "Exempted")
+
+        checks = dict(owner_status=owner_status, owner_passed=owner_passed, phase=metadata.get("phase"),
+                      outstanding={name: (conclusion or "unknown") if state == "completed" else state
+                                   for name, (state, conclusion) in latest.items()
+                                   if state != "completed" or conclusion not in ("success", "neutral", "skipped")})
+        submission_id = metadata.get("submission_id")
+        if checks["phase"] == "approved" and isinstance(submission_id, str) and UUID.fullmatch(submission_id):
+            try:
+                checks["merge_queue_status"] = self.merge_queue_status(key, pr, submission_id)
+            except Error as exc:
+                checks["merge_queue_error"] = str(exc)
+        return checks
+
+    def merge_queue_status(self, key, pr, submission_id):
+        repo, number = split(key)
+        owner, name = repo.split("/")
+        submission = self.get(f"/api/mergeq/submissions/{submission_id}")
+        change, status = submission.get("change"), submission.get("status")
+        if (submission.get("id") != submission_id or not isinstance(change, dict)
+                or not isinstance(status, str) or not status):
+            raise Error("CIBot did not return a Merge Queue submission")
+        if (change.get("origin") != HOST or change.get("prNumber") != number
+                or str(change.get("owner", "")).casefold() != owner or str(change.get("repo", "")).casefold() != name
+                or change.get("headSha") != pr["head"]
+                or (change.get("baseBranch") and change["baseBranch"] != pr["base_branch"])):
+            raise Error("Merge Queue submission is for a different PR revision")
+        return status
 
     def failures(self, key, pr):
         repo, _ = split(key)

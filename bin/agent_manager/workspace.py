@@ -22,9 +22,12 @@ def pull_ref(number):
     return f"refs/agent-manager/pulls/{number}"
 
 
+def git_args(path, *args):
+    return ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", str(path), *args]
+
+
 def git(path, *args, timeout=40):
-    return run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
-                "-C", str(path), *args], timeout=timeout)
+    return run(git_args(path, *args), timeout=timeout)
 
 
 def fetch_git(path, *args, timeout):
@@ -74,14 +77,35 @@ def remove_directory(path):
         shutil.rmtree(path)
 
 
-def remove_worktree(repo, path, branch, *, published_prefix=None):
+def check_worktree_files(path):
+    if git(path, "--no-optional-locks", "status", "--porcelain", "--ignore-submodules=none",
+           "--untracked-files=all").strip():
+        raise Error(f"Worktree has local changes: {path}")
+
+
+def worktree_records(repo):
+    return [record.split("\0") for record in
+            git(repo, "worktree", "list", "--porcelain", "-z").split("\0\0")]
+
+
+def check_worktree_removable(path, record):
+    if any(field == "locked" or field.startswith("locked ") for field in record):
+        raise Error(f"Worktree is locked: {path}")
+    check_worktree_files(path)
+    if Path(git(path, "rev-parse", "--absolute-git-dir").strip(), "modules").is_dir():
+        raise Error(f"Worktree has initialized submodules: {path}")
+
+
+def remove_worktree(repo, path, branch, *, published_prefix=None, base_ref=None, dry_run=False):
     exists = managed_directory(path)
     branch_ref = "refs/heads/" + branch
-    worktrees = git(repo, "worktree", "list", "--porcelain", "-z").split("\0")
-    registered = any(field.startswith("worktree ") and Path(field[9:]).resolve() == path.resolve()
-                     for field in worktrees)
-    if exists and not registered:
+    resolved = path.resolve()
+    record = next((fields for fields in worktree_records(repo)
+                   if fields[0].startswith("worktree ") and Path(fields[0][9:]).resolve() == resolved), None)
+    if exists and not record:
         raise Error(f"Worktree is not registered with its original repository: {path}")
+    if dry_run and exists:
+        check_worktree_removable(path, record)
 
     branches = dict(line.split() for line in git(
         repo, "for-each-ref", "--format=%(refname) %(objectname)", branch_ref).splitlines())
@@ -91,14 +115,23 @@ def remove_worktree(repo, path, branch, *, published_prefix=None):
         # A user may have switched to a detached commit while working here.
         tips.add(git(path, "rev-parse", "--verify", "HEAD").strip())
     for tip in tips:
+        if base_ref and base_ref != branch_ref:
+            try:
+                git(repo, "merge-base", "--is-ancestor", tip, base_ref, timeout=5)
+            except Error:
+                pass  # The commit might still be saved on a different branch.
+            else:
+                continue
         refs = git(repo, "for-each-ref", "--contains", tip, "--format=%(refname)").splitlines()
         if not any(ref != branch_ref and (
                 ref.startswith(("refs/heads/", "refs/remotes/", "refs/tags/"))
                 or (published_prefix and ref.startswith(published_prefix))) for ref in refs):
             raise Error(f"Worktree or branch has commits that are not saved elsewhere: {path} ({branch})")
 
+    if dry_run:
+        return
     # Git refuses dirty, locked, and otherwise unsafe worktrees without --force.
-    if registered:
+    if record:
         git(repo, "worktree", "remove", str(path), timeout=120)
     if branch_tip:
         git(repo, "branch", "-D", "--", branch)
@@ -119,7 +152,7 @@ class Workspace:
         path = self.checkout(key)
         return not path.is_symlink() and (path / ".git").is_file()
 
-    def reclaim_pr(self, store, key):
+    def reclaim_pr(self, store, key, *, dry_run=False):
         _, number = split(key)
         mirror, path = self.mirror(key), self.checkout(key)
         with store.lock("mirror-" + mirror.name, wait=True):
@@ -128,7 +161,9 @@ class Workspace:
                     raise Error(f"Worktree's Git cache is missing: {path}")
                 return
             pins = f"refs/agent-manager/commits/{number}/"
-            remove_worktree(mirror, path, f"agent-manager/{number}", published_prefix=pins)
+            remove_worktree(mirror, path, f"agent-manager/{number}", published_prefix=pins, dry_run=dry_run)
+            if dry_run:
+                return
             refs = git(mirror, "for-each-ref", "--format=%(refname)").splitlines()
             owned = [ref for ref in refs if ref.startswith(pins) or ref in (
                 pull_ref(number), f"refs/agent-manager/fetches/{number}")]

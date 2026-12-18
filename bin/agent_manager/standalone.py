@@ -23,7 +23,7 @@ def title_for(value):
 def prompt_title(prompt):
     if not prompt.strip() or "\0" in prompt or len(prompt.encode()) > 64000:
         raise Error("Use a nonempty prompt of up to 64 KB")
-    return " ".join(prompt.split())[:120].rstrip()
+    return " ".join(prompt.strip().splitlines()[0].split())[:120].rstrip()
 
 
 class Standalone:

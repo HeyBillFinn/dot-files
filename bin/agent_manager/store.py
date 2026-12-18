@@ -16,6 +16,8 @@ SESSION_ID = re.compile(r"session-[0-9a-f]{32}\Z")
 DEFAULT_REVIEWER = "auto_review"
 REVIEWER_LABELS = {DEFAULT_REVIEWER: "Auto-review", "user": "Ask me"}
 CLOSE_GRACE = 24 * 60 * 60
+REVIEW_ARCHIVE = "review-archive:"
+SESSION_TITLE = "session-title:"
 
 
 def slug(key):
@@ -58,6 +60,11 @@ class Store:
                     key TEXT PRIMARY KEY, closed_at REAL, cleanup_error TEXT,
                     legacy INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS worktree_removals (
+                    path TEXT PRIMARY KEY, checkout TEXT NOT NULL, identity TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('queued', 'removing', 'blocked')), queued_at REAL NOT NULL,
+                    retry_at REAL NOT NULL DEFAULT 0, error TEXT
+                );
             """)
             # Older closes promised to keep the workspace. Only a new close schedules deletion.
             db.execute("""INSERT OR IGNORE INTO closed_sessions (key, closed_at, legacy)
@@ -82,7 +89,7 @@ class Store:
                 fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
             except BlockingIOError as exc:
                 raise Busy(f"{name} is already running") from exc
-            yield
+            yield f.fileno()
 
     @staticmethod
     def decode(row):
@@ -116,8 +123,8 @@ class Store:
                 title = value if queue == "mine" else value.get("title") or key
                 flag = 1 if queue == "mine" else json.dumps(value)
                 db.execute(f"""INSERT INTO prs(key,title,{queue}) SELECT ?,?,?
-                    WHERE NOT EXISTS (SELECT 1 FROM closed_sessions WHERE key=? AND closed_at IS NULL)
-                    ON CONFLICT(key) DO UPDATE SET {queue}=excluded.{queue}""", (key, title, flag, key))
+                    WHERE ? OR NOT EXISTS (SELECT 1 FROM closed_sessions WHERE key=? AND closed_at IS NULL)
+                    ON CONFLICT(key) DO UPDATE SET {queue}=excluded.{queue}""", (key, title, flag, queue == "mine", key))
             db.execute("""UPDATE prs SET inactive_at=CASE
                 WHEN mine=0 AND assigned IS NULL THEN COALESCE(inactive_at, ?)
                 ELSE NULL END""", (now,))
@@ -161,6 +168,23 @@ class Store:
             if not saved.rowcount:
                 raise Error("This session is already closed or no longer exists")
 
+    def reconcile_review_archive(self, key, assigned):
+        marker = REVIEW_ARCHIVE + key
+        with self.lock("pane-" + slug(key), wait=True), self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            state = db.execute("SELECT value FROM settings WHERE key=?", (marker,)).fetchone()
+            if assigned and state:
+                if json.loads(state[0]) == "archived":
+                    db.execute("DELETE FROM closed_sessions WHERE key=?", (key,))
+                db.execute("DELETE FROM settings WHERE key=?", (marker,))
+            elif not assigned and not state:
+                closed = db.execute("""INSERT INTO closed_sessions(key, closed_at)
+                    SELECT key, ? FROM prs WHERE key=? AND mine=0 AND edit=0 AND thread IS NOT NULL
+                    ON CONFLICT(key) DO NOTHING""",
+                                    (time.time(), key))
+                if closed.rowcount:
+                    db.execute("INSERT INTO settings VALUES (?,?)", (marker, json.dumps("archived")))
+
     def unclose_session(self, key, *, now=None):
         with self.lock("pane-" + slug(key)), self.connect() as db:
             cutoff = (time.time() if now is None else now) - CLOSE_GRACE
@@ -168,6 +192,9 @@ class Store:
                                   (key, cutoff))
             if not restored.rowcount:
                 raise Error("The 24-hour restore window has ended")
+            if not SESSION_ID.fullmatch(key):
+                db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)",
+                           (REVIEW_ARCHIVE + key, json.dumps("restored")))
 
     def require_open(self, key):
         if closure := self.closure(key):
@@ -186,10 +213,15 @@ class Store:
                 db.execute("DELETE FROM closed_sessions WHERE key=?", (key,))
             else:
                 db.execute("DELETE FROM prs WHERE key=?", (key,))
-                # The next PR scan must not recreate a session the user closed.
-                db.execute("UPDATE closed_sessions SET closed_at=NULL, cleanup_error=NULL WHERE key=?", (key,))
+                was_auto_archived = db.execute("DELETE FROM settings WHERE key=? AND value=?",
+                                               (REVIEW_ARCHIVE + key, json.dumps("archived"))).rowcount
+                if was_auto_archived:
+                    db.execute("DELETE FROM closed_sessions WHERE key=?", (key,))
+                else:
+                    # The next PR scan must not recreate a session the user closed.
+                    db.execute("UPDATE closed_sessions SET closed_at=NULL, cleanup_error=NULL WHERE key=?", (key,))
             db.executemany("DELETE FROM settings WHERE key=?",
-                           [(prefix + key,) for prefix in ("prompt:", "start:", "reviewer:")])
+                           [(prefix + key,) for prefix in ("prompt:", "start:", "reviewer:", REVIEW_ARCHIVE, SESSION_TITLE)])
 
     def add_session(self, key, title, cwd, repo, *, prompt=None, pending=False):
         with self.connect() as db:
@@ -227,10 +259,16 @@ class Store:
         with self.connect() as db:
             db.execute("DELETE FROM settings WHERE key IN (?, ?)", ("prompt:" + key, "start:" + key))
 
-    def rename_session(self, key, title):
+    def set_session_title(self, key, title):
+        self.set(SESSION_TITLE + key, title)
+
+    def session_title(self, key):
+        return self.setting(SESSION_TITLE + key)
+
+    def session_titles(self):
         with self.connect() as db:
-            if not db.execute("UPDATE sessions SET title=? WHERE key=?", (title, key)).rowcount:
-                raise Error(f"Unknown session: {key}")
+            return {row["key"].removeprefix(SESSION_TITLE): json.loads(row["value"])
+                    for row in db.execute("SELECT key, value FROM settings WHERE key GLOB ?", (SESSION_TITLE + "*",))}
 
     def review_dir(self, key):
         return self.home / "reviews" / slug(key)

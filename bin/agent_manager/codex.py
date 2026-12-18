@@ -2,18 +2,20 @@
 import contextlib
 import json
 import os
+import re
 import selectors
 import signal
 import sqlite3
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .providers import Error, UUID, binary, run
+from .providers import Error, HOST, UUID, binary, canonical, run
 from .store import DEFAULT_REVIEWER
 
 CONFIG = (
@@ -89,29 +91,173 @@ class _HistoryActivity:
 _activity_cache: dict[Path, _HistoryActivity] = {}
 
 
-def _conversation_update(path):
+def _rollout_state(path, cache, state_type):
     info = path.stat()
     if not stat.S_ISREG(info.st_mode):
-        return None, False
+        raise ValueError("Not a Codex transcript")
     identity = (info.st_dev, info.st_ino)
     snapshot = (info.st_size, info.st_mtime_ns)
-    activity = _activity_cache.get(path)
-    if (activity is None or identity != activity.identity
-            or (activity.snapshot and info.st_size < activity.snapshot[0])
-            or (activity.snapshot and info.st_size == activity.snapshot[0] and snapshot != activity.snapshot)):
-        activity = _activity_cache[path] = _HistoryActivity(identity)
-    if snapshot != activity.snapshot:
-        # Check only appended events on redraw. Retry a partial last line on the
-        # next change, since Codex can still be writing it.
+    state = cache.get(path)
+    if (state is None or identity != state.identity
+            or (state.snapshot and info.st_size < state.snapshot[0])
+            or (state.snapshot and info.st_size == state.snapshot[0] and snapshot != state.snapshot)):
+        state = cache[path] = state_type(identity)
+    if snapshot != state.snapshot:
+        # Read only appended records and leave an unfinished line for next time.
         with path.open("rb") as transcript:
-            transcript.seek(activity.offset)
+            transcript.seek(state.offset)
             for line in transcript:
                 if not line.endswith(b"\n"):
                     break
-                activity.record(line)
-                activity.offset += len(line)
-        activity.snapshot = snapshot
+                state.record(line)
+                state.offset += len(line)
+        state.snapshot = snapshot
+    return state
+
+
+def _conversation_update(path):
+    activity = _rollout_state(path, _activity_cache, _HistoryActivity)
     return activity.at, activity.turn is not None and activity.trigger == "user"
+
+
+PR_LINK = re.compile(rf"https://{re.escape(HOST)}/([\w.-]+/[\w.-]+)/pull/([1-9][0-9]{{0,11}})(?![\w%-])", re.ASCII)
+PR_CREATED = re.compile(
+    r"\b(?:created|opened|published)\s+(?:(?:a|the|your|new|draft)\s+)*"
+    r"(?:(?=https://|\[[^\]\n]+\]\(https://)|\*{0,2}(?:pull request|PR)\b)", re.I)
+PR_CITATION = re.compile(
+    r"[\s`:#*–—-]*(?:[\w.-]+/[\w.-]+#)?\d*[\s`:*–—-]*(?:\[[^\]\n]*\]\()?<?")
+GH_CREATE = re.compile(r"\bgh[ \t]+pr[ \t]+create\b")
+EXITED_OK = re.compile(r"^Process exited with code 0\s*$", re.M)
+
+
+def _text_blocks(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(block["text"] for block in content if isinstance(block, dict)
+                         and block.get("type") in ("text", "output_text") and isinstance(block.get("text"), str))
+    return ""
+
+
+class _QuickPRHistory:
+    def __init__(self, identity):
+        self.identity, self.snapshot, self.offset = identity, None, 0
+        self.creates, self.prs = set(), set()
+
+    def add(self, match):
+        if match:
+            with contextlib.suppress(Error):
+                self.prs.add(canonical(match[1], int(match[2])))
+
+    def add_output(self, output):
+        for line in output.splitlines():
+            self.add(PR_LINK.fullmatch(line.strip()))
+
+    def record(self, line):
+        if (HOST.encode() not in line and not (b"gh" in line and b"create" in line)
+                and not (self.creates and b"call_output" in line)):
+            return
+        try:
+            event = json.loads(line)
+            payload = event["payload"]
+            kind = payload["type"]
+            if event["type"] == "response_item":
+                call = payload.get("call_id")
+                if kind in ("function_call", "custom_tool_call") and payload.get("name") in ("exec_command", "exec"):
+                    if call and GH_CREATE.search(payload.get("arguments") or payload.get("input") or ""):
+                        self.creates.add(call)
+                elif kind in ("function_call_output", "custom_tool_call_output") and call in self.creates:
+                    self.creates.remove(call)
+                    output = _text_blocks(payload.get("output"))
+                    with contextlib.suppress(ValueError):
+                        result = json.loads(output)
+                        if isinstance(result, dict) and result.get("exit_code") == 0:
+                            self.add_output(result.get("output") or "")
+                    if EXITED_OK.search(output):
+                        self.add_output(output)
+                return
+            if event["type"] != "event_msg":
+                return
+            if kind == "item_completed":
+                # Native Codex shell tools record their command and result together.
+                item = payload.get("item") or {}
+                if (item.get("type") == "CommandExecution" and item.get("exit_code") == 0
+                        and GH_CREATE.search(" ".join(item.get("command") or []))):
+                    self.add_output(item.get("aggregated_output") or "")
+                return
+            if kind != "task_complete":
+                return
+            text = payload.get("last_agent_message") or ""
+            for match in PR_CREATED.finditer(text):
+                citation = text[match.end():match.end() + 160]
+                link = PR_LINK.search(citation)
+                if link and PR_CITATION.fullmatch(citation[:link.start()]):
+                    self.add(link)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass
+
+
+_quick_pr_cache: dict[Path, _QuickPRHistory] = {}
+_quick_pr_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def history_db():
+    home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().absolute()
+    versions = [(int(version), db) for db in home.glob("state_*.sqlite")
+                if (version := db.stem.removeprefix("state_")).isdecimal()]
+    if not versions:
+        raise OSError("Codex history database is not available yet")
+    with contextlib.closing(sqlite3.connect(max(versions)[1].as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+        yield home, db
+
+
+def quick_pr_mentions(threads):
+    """Read PR creation evidence from the selected Codex threads."""
+    ids = list(dict.fromkeys(threads))
+    mentions = {}
+    if not ids:
+        return mentions
+    try:
+        with history_db() as (home, db):
+            for start in range(0, len(ids), 900):
+                batch = ids[start:start + 900]
+                params = ",".join("?" for _ in batch)
+                for thread, location in db.execute(
+                        f"SELECT id, rollout_path FROM threads WHERE id IN ({params})", batch):
+                    if isinstance(location, str) and location:
+                        with _quick_pr_lock, contextlib.suppress(OSError, ValueError):
+                            history = _rollout_state(home / location, _quick_pr_cache, _QuickPRHistory)
+                            if history.prs:
+                                mentions[thread] = history.prs.copy()
+    except (OSError, sqlite3.Error):
+        pass
+    return mentions
+
+
+def native_thread(cwd, started_at):
+    """Resolve a new native thread in its task's private directory."""
+    try:
+        with history_db() as (_, db):
+            ids = db.execute("SELECT id FROM threads WHERE cwd=? AND created_at>=? AND source='cli' LIMIT 2",
+                             (str(Path(cwd).resolve()), int(started_at))).fetchall()
+            if len(ids) == 1 and UUID.fullmatch(ids[0][0]):
+                return ids[0][0]
+    except (OSError, sqlite3.Error):
+        pass
+    return None
+
+
+def native_title(thread):
+    try:
+        with history_db() as (_, db):
+            row = db.execute("SELECT title, first_user_message FROM threads WHERE id=?", (thread,)).fetchone()
+            if row and (first := (row[1] or "").strip()):
+                title = (row[0] or "").strip() or first
+                return " ".join(title.splitlines()[0].split())[:120].rstrip()
+    except (OSError, sqlite3.Error):
+        pass
+    return None
 
 
 def session_times(threads):
@@ -119,14 +265,8 @@ def session_times(threads):
     ids = sorted({thread for thread in threads if thread})
     if not ids:
         return {}, {}, set()
-    home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser().absolute()
     try:
-        versions = [(int(version), db) for db in home.glob("state_*.sqlite")
-                    if (version := db.stem.removeprefix("state_")).isdecimal()]
-        if not versions:
-            return {}, {}, set()
-        path = max(versions)[1]
-        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
+        with history_db() as (home, db):
             columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
             created = "created_at" if "created_at" in columns else "NULL"
             if "created_at_ms" in columns:
@@ -192,21 +332,31 @@ class Codex:
             raise Error("Codex returned an invalid workspace choice")
         return choice["repo"], choice["title"]
 
-    def resume(self, thread, cwd, *, instructions=None, add_dir=None, prompt=None, reviewer=DEFAULT_REVIEWER):
-        if not UUID.fullmatch(thread):
-            raise Error("Invalid saved Codex session ID")
+    def interactive(self, cwd, *, thread=None, instructions=None, add_dir=None, prompt=None,
+                    reviewer=DEFAULT_REVIEWER, untrusted=False):
         # Interactive sessions keep the user's normal tools. The unattended
         # orientation below has its own stricter configuration.
-        cmd = [self.executable, "resume", thread, "-C", str(cwd),
-               "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
-               "-c", "approvals_reviewer=" + json.dumps(reviewer)]
+        cmd = [self.executable]
+        if thread:
+            if not UUID.fullmatch(thread):
+                raise Error("Invalid saved Codex session ID")
+            cmd += ["resume", thread]
+        cmd += ["-C", str(cwd), "--sandbox", "workspace-write", "--ask-for-approval", "on-request",
+                "-c", "approvals_reviewer=" + json.dumps(reviewer)]
         if instructions is not None:
             cmd += ["-c", "developer_instructions=" + json.dumps(instructions, ensure_ascii=False)]
+        if untrusted:
+            cmd += ["-c", "projects." + json.dumps(str(Path(cwd).resolve())) + '.trust_level="untrusted"']
         if add_dir is not None:
             cmd += ["--add-dir", str(add_dir)]
         if prompt:
             cmd += ["--", prompt]
         return cmd
+
+    def resume(self, thread, cwd, **kwargs):
+        if not thread:
+            raise Error("Invalid saved Codex session ID")
+        return self.interactive(cwd, thread=thread, **kwargs)
 
     def delete_thread(self, thread):
         if not UUID.fullmatch(thread):
