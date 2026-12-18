@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Assign unassigned Orbit agents to workspaces named after their Jira tickets."""
+
+import argparse
+from collections import defaultdict
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from uuid import UUID
+
+
+SIDEBAR_HIDDEN_SOURCES = {"trailhead", "orbit-library", "orbit-eval", "orb_brain"}
+JIRA_KEY = re.compile(r"(?<!\w)[A-Z][A-Z0-9_]+-[1-9][0-9]*(?!\w)")
+JIRA_LINK = re.compile(
+    r"https?://(?:jira\.corp\.stripe\.com/browse|go/jira)/"
+    r"([A-Z][A-Z0-9_]+-[1-9][0-9]*)(?![\w-])",
+    re.IGNORECASE,
+)
+USER_MESSAGE = re.compile(
+    r"^\[user\] (.*?)(?=^\[(?:user|assistant|system|developer|tool)\] |\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+
+
+def pay(args, label, *, cwd=None):
+    try:
+        result = subprocess.run(
+            ["pay", "agent", *args], cwd=cwd, check=True, capture_output=True, text=True,
+        )
+    except FileNotFoundError as error:
+        raise RuntimeError("Install the pay CLI and make sure it is on PATH.") from error
+    except subprocess.CalledProcessError as error:
+        detail = error.stderr.strip() or f"exit status {error.returncode}"
+        raise RuntimeError(f"Orbit {label} failed: {detail}") from error
+    return result.stdout
+
+
+def pay_json(args, label):
+    try:
+        page = json.loads(pay([*args, "--json"], label))
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"Invalid JSON from pay while reading {label}.") from error
+    if not isinstance(page, dict):
+        raise RuntimeError(f"Unexpected response from pay while reading {label}.")
+    return page
+
+
+def orbit_pages(args, label, more_key="hasMore"):
+    cursor_args = []
+    seen_cursors = set()
+    while True:
+        page = pay_json(args + cursor_args, label)
+        yield page
+        if not page.get(more_key):
+            return
+
+        cursor = page.get("cursor")
+        if not isinstance(cursor, str) or not cursor or cursor in seen_cursors:
+            raise RuntimeError(f"Could not get the next page of Orbit {label}: invalid cursor.")
+        seen_cursors.add(cursor)
+        cursor_args = ["--cursor", cursor]
+
+
+def orbit_records(resource):
+    key = f"{resource}s"
+    args = [resource, "list", "--limit", "200", "--sort", "modified_at"]
+    for page in orbit_pages(args, key):
+        # Protobuf JSON omits empty lists.
+        rows = page.get(key, [])
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or not row.get("id") for row in rows
+        ):
+            raise RuntimeError(f"Unexpected response from pay while listing {key}.")
+        yield from rows
+
+
+def is_candidate(session):
+    return not (
+        session.get("workspaceId")
+        or session.get("archived")
+        or session.get("parentSessionId")
+        or session.get("sourceReference") in SIDEBAR_HIDDEN_SOURCES
+        or any(
+            prop.get("type") == "SESSION_PROPERTY_TYPE_TERMINAL_PARENT"
+            for prop in session.get("properties", [])
+        )
+    )
+
+
+def session_details(session_id):
+    details = pay_json(["session", "get", session_id], f"session {session_id}")
+    if details.get("id") != session_id:
+        raise RuntimeError(f"Unexpected response from pay for session {session_id}.")
+    return details
+
+
+def text_blocks(blocks):
+    return "".join(
+        block["text"] for block in blocks
+        if isinstance(block, dict) and block.get("type") == "text"
+        and isinstance(block.get("text"), str)
+    )
+
+
+def user_prompt(content):
+    # pay prints role-tagged messages for workflow sessions and JSON lines for Codex.
+    match = USER_MESSAGE.search(content)
+    if match:
+        return match[1].strip()
+    for line in content.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "event_msg":
+            payload = event.get("payload") or {}
+            if payload.get("type") == "user_message":
+                return (payload.get("message") or "").strip()
+            if payload.get("type") == "item_completed":
+                item = payload.get("item") or {}
+                if item.get("type") in ("UserMessage", "userMessage"):
+                    return text_blocks(item.get("content") or []).strip()
+        if event.get("direction") == "ToCodex":
+            message = event.get("message") or {}
+            if message.get("method") == "turn/start":
+                return text_blocks((message.get("params") or {}).get("input") or []).strip()
+    return None
+
+
+def find_jira(session):
+    session_id = session["id"]
+    if session.get("isRunContinuation") or session.get("sourceReference") == "orbit-run":
+        key = session_details(session_id).get("runItemJiraKey", "").upper()
+        if JIRA_KEY.fullmatch(key):
+            return [key], "Orbit Run"
+
+    for page in orbit_pages(
+        ["session", "logs", session_id, "--limit", "25"], f"logs for {session_id}", "has_more",
+    ):
+        prompt = user_prompt(page.get("content", ""))
+        if prompt is not None:
+            links = JIRA_LINK.findall(prompt)
+            keys = [key.upper() for key in links] if links else JIRA_KEY.findall(prompt)
+            return list(dict.fromkeys(keys)), "Jira link in prompt" if links else "prompt"
+    return [], "prompt"
+
+
+def matching_workspaces(keys):
+    matches = defaultdict(dict)
+    if keys:
+        for workspace in orbit_records("workspace"):
+            title = workspace.get("title")
+            if title in keys and not workspace.get("archived"):
+                matches[title][workspace["id"]] = bool(workspace.get("isPrivate"))
+    return matches
+
+
+def build_plan():
+    groups = defaultdict(list)
+    skipped = []
+    sessions = {row["id"]: row for row in orbit_records("session") if is_candidate(row)}
+    for session in sessions.values():
+        try:
+            keys, source = find_jira(session)
+        except RuntimeError as error:
+            skipped.append((session, f"Jira lookup failed: {error}"))
+            continue
+        if len(keys) == 1:
+            groups[keys[0]].append((session, source))
+        else:
+            reason = f"multiple Jira keys: {', '.join(keys)}" if keys else "no Jira key found"
+            skipped.append((session, reason))
+
+    matches = matching_workspaces(groups)
+    plan = {}
+    for key, agents in groups.items():
+        if len(matches[key]) > 1:
+            skipped.extend((agent, f"multiple open workspaces named {key}") for agent, _ in agents)
+        else:
+            plan[key] = (matches[key], agents)
+    return plan, skipped
+
+
+def agent_label(agent):
+    title = "".join(char if char.isprintable() else " " for char in agent.get("title", ""))
+    return f"{' '.join(title.split()) or '(untitled)'} ({agent['id']})"
+
+
+def print_plan(plan, skipped):
+    for key, (matches, agents) in plan.items():
+        if matches:
+            workspace_id, private = next(iter(matches.items()))
+            target = f"use {'private' if private else 'shared'} workspace {workspace_id}"
+        else:
+            target = "create workspace"
+        print(f"{key}: {target}")
+        for agent, source in agents:
+            print(f"  {agent_label(agent)} [{source}]")
+    if skipped:
+        print("Skipped:")
+        for agent, reason in skipped:
+            print(f"  {agent_label(agent)}: {reason}")
+
+
+def create_workspace(key):
+    # Running from a checkout would attach its unrelated git branch to the workspace.
+    with tempfile.TemporaryDirectory() as directory:
+        output = pay(["workspace", "create", key], f"workspace creation for {key}", cwd=directory)
+    for line in output.splitlines():
+        if line.startswith("Created workspace:"):
+            try:
+                return str(UUID(line.partition(":")[2].strip()))
+            except ValueError:
+                break
+    raise RuntimeError(f"Could not read the created workspace ID for {key}; rerun to refresh.")
+
+
+def apply_plan(plan):
+    current = matching_workspaces(plan)
+    assigned = 0
+    for key, (reviewed, agents) in plan.items():
+        if current[key] != reviewed:
+            print(f"Skipped {key}: matching workspaces changed; rerun to review.", file=sys.stderr)
+            continue
+        workspace_id = next(iter(reviewed), None)
+        for agent, _ in agents:
+            session_id = agent["id"]
+            try:
+                if not is_candidate(session_details(session_id)):
+                    print(f"Skipped {agent_label(agent)}: no longer eligible.", file=sys.stderr)
+                    continue
+                if not workspace_id:
+                    try:
+                        workspace_id = create_workspace(key)
+                    except RuntimeError as error:
+                        print(error, file=sys.stderr)
+                        break
+                    print(f"Created workspace {key} ({workspace_id}).")
+                    if not is_candidate(session_details(session_id)):
+                        print(f"Skipped {agent_label(agent)}: no longer eligible.", file=sys.stderr)
+                        continue
+                pay(
+                    ["workspace", "assign", workspace_id, "--session-id", session_id],
+                    f"assignment for {session_id}",
+                )
+            except RuntimeError as error:
+                print(error, file=sys.stderr)
+                continue
+            assigned += 1
+            print(f"Assigned {agent_label(agent)} to {key}.")
+    return assigned
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="show the plan without applying it")
+    args = parser.parse_args()
+
+    try:
+        plan, skipped = build_plan()
+        print_plan(plan, skipped)
+        total = sum(len(agents) for _, agents in plan.values())
+        if not total:
+            print("No assignments to make.")
+            return 0
+        if args.dry_run:
+            return 0
+        try:
+            answer = input(f"Apply {total} assignment(s)? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            answer = ""
+        if answer not in {"y", "yes"}:
+            print("No changes made.")
+            return 0
+
+        assigned = apply_plan(plan)
+        print(f"Assigned {assigned} of {total} agents.")
+        return int(assigned != total)
+    except RuntimeError as error:
+        parser.exit(1, f"{parser.prog}: {error}\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

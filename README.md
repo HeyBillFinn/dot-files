@@ -2,6 +2,12 @@
 
 These are my dot-files.
 
+## Orbit workspaces
+
+Run `bin/orbit-assign-workspaces` to organize your top-level, unassigned Orbit agents. It uses the Jira ticket linked in Orbit Run or looks for a ticket in the agent's first prompt. Agents without a clear match are skipped.
+
+Review the proposed assignments before confirming. The tool reuses an open workspace with the exact Jira key as its title, or creates one if needed. Use `--dry-run` to preview without a confirmation prompt. The tool uses your authenticated `pay` CLI.
+
 # Helpful Ubuntu Tools
 
 - Remap capslock to ctrl using `gnome-tweak-tool`
