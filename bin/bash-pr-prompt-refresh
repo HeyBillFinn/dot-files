@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+
+# Refresh one bash PR prompt cache entry. The caller creates the lock
+# directory atomically; this process owns removing it.
+
+if [ "$#" -ne 6 ]; then
+  exit 2
+fi
+
+repo_root="$1"
+branch="$2"
+cache_file="$3"
+lock_dir="$4"
+profile_file="$5"
+profile_enabled="$6"
+
+cleanup() {
+  rm -f "$lock_dir/pid" 2>/dev/null || true
+  rmdir "$lock_dir" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+clock_ns() {
+  local seconds fraction value
+  if [[ "${EPOCHREALTIME:-}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    seconds="${EPOCHREALTIME%.*}"
+    fraction="${EPOCHREALTIME#*.}000000000"
+    printf '%s%s' "$seconds" "${fraction:0:9}"
+    return 0
+  fi
+
+  value=$(date +%s%N 2>/dev/null)
+  if [[ "$value" =~ ^[0-9]+$ ]]; then
+    printf '%s' "$value"
+    return 0
+  fi
+  if command -v gdate >/dev/null 2>&1; then
+    value=$(gdate +%s%N 2>/dev/null)
+    if [[ "$value" =~ ^[0-9]+$ ]]; then
+      printf '%s' "$value"
+      return 0
+    fi
+  fi
+  printf '%s000000000' "$(date +%s 2>/dev/null)"
+}
+
+profile_log() {
+  local label="$1"
+  local elapsed_ns="$2"
+  local profile_dir="${profile_file%/*}"
+  local elapsed_ms
+
+  [ "$profile_dir" != "$profile_file" ] || profile_dir=.
+  mkdir -p "$profile_dir" 2>/dev/null || return 0
+  elapsed_ms=$((elapsed_ns / 1000000))
+  printf '%s\t%s\t%sms\trepo=%s\tbranch=%s\n' \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)" \
+    "$label" "$elapsed_ms" "$repo_root" "$branch" \
+    >> "$profile_file" 2>/dev/null
+}
+
+profile_start=""
+if [ "$profile_enabled" = 1 ]; then
+  profile_start=$(clock_ns)
+fi
+
+cd "$repo_root" 2>/dev/null || exit 1
+
+cached_number=""
+cached_url=""
+cached_state=""
+if [ -r "$cache_file" ]; then
+  cache_line=0
+  while IFS= read -r cache_value || [ -n "$cache_value" ]; do
+    cache_line=$((cache_line + 1))
+    case "$cache_line" in
+      2) cached_number="$cache_value" ;;
+      3) cached_url="$cache_value" ;;
+      4)
+        case "$cache_value" in
+          ok|failure) ;;
+          *) cached_state="$cache_value" ;;
+        esac
+        ;;
+    esac
+  done < "$cache_file"
+fi
+
+remote_url=$(git remote get-url origin 2>/dev/null || true)
+host=""
+case "$remote_url" in
+  ssh://*)
+    remote_url="${remote_url#ssh://}"
+    remote_url="${remote_url#*@}"
+    host="${remote_url%%/*}"
+    ;;
+  https://*|http://*)
+    remote_url="${remote_url#*://}"
+    host="${remote_url%%/*}"
+    ;;
+  *@*)
+    remote_url="${remote_url#*@}"
+    host="${remote_url%%:*}"
+    ;;
+esac
+
+lookup_succeeded=0
+pr_info=""
+if [ -n "$host" ]; then
+  if pr_info=$(GH_HOST="$host" gh pr list --head "$branch" --state all \
+    --limit 100 --json number,url,state \
+    --jq 'if length == 0 then "" else (map(select(.state == "OPEN")) + map(select(.state != "OPEN"))) | .[0] | "\(.number)\t\(.url)\t\(.state)" end' \
+    2>/dev/null); then
+    lookup_succeeded=1
+  fi
+else
+  if pr_info=$(gh pr list --head "$branch" --state all --limit 100 \
+    --json number,url,state \
+    --jq 'if length == 0 then "" else (map(select(.state == "OPEN")) + map(select(.state != "OPEN"))) | .[0] | "\(.number)\t\(.url)\t\(.state)" end' \
+    2>/dev/null); then
+    lookup_succeeded=1
+  fi
+fi
+
+IFS=$'\t' read -r pr_number pr_url pr_state <<< "$pr_info"
+if [ "$lookup_succeeded" -eq 0 ] && [ -n "$cached_number" ] && [ -n "$cached_url" ]; then
+  pr_number="$cached_number"
+  pr_url="$cached_url"
+  pr_state="${cached_state:-OPEN}"
+fi
+
+now=$(date +%s 2>/dev/null) || exit 1
+if [ "$lookup_succeeded" -eq 0 ]; then
+  cache_status=failure
+else
+  cache_status=ok
+fi
+
+tmp_file="${cache_file}.tmp.$$"
+if printf '%s\n%s\n%s\n%s\n%s\n' \
+  "$now" "$pr_number" "$pr_url" "$pr_state" "$cache_status" > "$tmp_file" 2>/dev/null; then
+  mv -f "$tmp_file" "$cache_file" 2>/dev/null || rm -f "$tmp_file"
+else
+  rm -f "$tmp_file"
+fi
+
+if [ "$profile_enabled" = 1 ] && [[ "$profile_start" =~ ^[0-9]+$ ]]; then
+  profile_end=$(clock_ns)
+  if [[ "$profile_end" =~ ^[0-9]+$ ]] && (( profile_end >= profile_start )); then
+    profile_log parse_git_pr.refresh "$((profile_end - profile_start))"
+  fi
+fi

@@ -1861,6 +1861,8 @@ _bash_prompt_pr_status() {
     esac
   elif [ "$state" = NO_GIT ]; then
     label='<no git>'
+  elif [ "$state" = REFRESHING ]; then
+    label='<PR?>'
   fi
 
   printf '\001\033[%sm\002' "$color"
@@ -1872,12 +1874,122 @@ _bash_prompt_pr_status() {
   printf '\001\033[39m\002'
 }
 
-parse_git_pr() {
+_bash_prompt_clock_ns() {
+  local seconds fraction value
+
+  # EPOCHREALTIME is available in newer Bash versions and avoids starting a
+  # process for each timing sample.
+  if [[ "${EPOCHREALTIME:-}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    seconds="${EPOCHREALTIME%.*}"
+    fraction="${EPOCHREALTIME#*.}000000000"
+    printf '%s%s' "$seconds" "${fraction:0:9}"
+    return 0
+  fi
+
+  # GNU date supports %N; BSD date does not. Profiling remains useful with a
+  # one-second fallback when neither a high-resolution clock nor gdate exists.
+  value=$(date +%s%N 2>/dev/null)
+  if [[ "$value" =~ ^[0-9]+$ ]]; then
+    printf '%s' "$value"
+    return 0
+  fi
+  if command -v gdate >/dev/null 2>&1; then
+    value=$(gdate +%s%N 2>/dev/null)
+    if [[ "$value" =~ ^[0-9]+$ ]]; then
+      printf '%s' "$value"
+      return 0
+    fi
+  fi
+
+  printf '%s000000000' "$(date +%s 2>/dev/null)"
+}
+
+_bash_prompt_profile_log() {
+  local label="$1"
+  local elapsed_ns="$2"
+  local profile_file="${BASH_PR_PROMPT_PROFILE_FILE:-${TMPDIR:-/tmp}/bash-pr-prompt/profile.log}"
+  local profile_dir="${profile_file%/*}"
+  local elapsed_ms
+
+  [ "$profile_dir" != "$profile_file" ] || profile_dir=.
+  mkdir -p "$profile_dir" 2>/dev/null || return 0
+  elapsed_ms=$((elapsed_ns / 1000000))
+  printf '%s\t%s\t%sms\tcwd=%s\n' \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)" \
+    "$label" "$elapsed_ms" "$PWD" >> "$profile_file" 2>/dev/null
+}
+
+# Set BASH_PR_PROMPT_PROFILE=1 before sourcing .bashrc to record timings. The
+# profile is written to $BASH_PR_PROMPT_PROFILE_FILE, or to the same cache
+# directory as the PR records by default. Set BASH_PR_PROMPT_CACHE_DIR to move
+# the cache out of TMPDIR. This command shows recent samples.
+bash_prompt_profile() {
+  local profile_file="${BASH_PR_PROMPT_PROFILE_FILE:-${TMPDIR:-/tmp}/bash-pr-prompt/profile.log}"
+  local lines="${1:-20}"
+  if [ ! -r "$profile_file" ]; then
+    echo "No prompt profile samples yet: $profile_file"
+    return 0
+  fi
+  tail -n "$lines" "$profile_file"
+}
+
+_bash_prompt_pr_schedule_refresh() {
+  local repo_root="$1"
+  local branch="$2"
+  local cache_file="$3"
+  local cache_dir="$4"
+  local refresh_script="${BASH_PR_PROMPT_REFRESHER:-$HOME/dot-files/bin/bash-pr-prompt-refresh}"
+  local lock_dir="${cache_file}.lock"
+  local profile_file="${BASH_PR_PROMPT_PROFILE_FILE:-$cache_dir/profile.log}"
+  local profile_enabled="${BASH_PR_PROMPT_PROFILE:-0}"
+
+  [ -f "$refresh_script" ] || return 0
+  if ! mkdir "$lock_dir" 2>/dev/null; then
+    # Recover a lock left by a killed refresh. The starting marker prevents a
+    # second prompt from racing the child before it records its real PID.
+    if [ ! -r "$lock_dir/pid" ]; then
+      rmdir "$lock_dir" 2>/dev/null || true
+    else
+      local refresh_pid started_at lock_now
+      refresh_pid=$(cat "$lock_dir/pid" 2>/dev/null)
+      case "$refresh_pid" in
+        starting:*)
+          started_at="${refresh_pid#starting:}"
+          lock_now=$(date +%s 2>/dev/null)
+          if [[ "$started_at" =~ ^[0-9]+$ && "$lock_now" =~ ^[0-9]+$ ]] &&
+            (( lock_now - started_at > 60 )); then
+            rm -f "$lock_dir/pid" 2>/dev/null
+            rmdir "$lock_dir" 2>/dev/null || true
+          fi
+          ;;
+        *)
+          if [[ "$refresh_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$refresh_pid" 2>/dev/null; then
+            rm -f "$lock_dir/pid" 2>/dev/null
+            rmdir "$lock_dir" 2>/dev/null || true
+          fi
+          ;;
+      esac
+    fi
+    return 0
+  fi
+
+  printf 'starting:%s\n' "$(date +%s 2>/dev/null)" > "$lock_dir/pid" 2>/dev/null || true
+
+  # nohup keeps a slow network lookup alive if the shell exits while the
+  # refresh is running. The refresh script removes the lock on exit.
+  nohup bash "$refresh_script" \
+    "$repo_root" "$branch" "$cache_file" "$lock_dir" \
+    "$profile_file" "$profile_enabled" \
+    </dev/null >/dev/null 2>&1 &
+  local refresh_pid=$!
+  printf '%s\n' "$refresh_pid" > "$lock_dir/pid" 2>/dev/null || true
+}
+
+_parse_git_pr() {
   local branch repo_root cache_dir cache_file cache_key now
   local cache_ttl failure_cache_ttl cached_ttl
   local cached_at cached_number cached_url cached_state cached_status
   local cache_line cache_value
-  local host lookup_succeeded pr_info pr_number pr_url pr_state
 
   repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || {
     _bash_prompt_pr_status NO_GIT
@@ -1894,7 +2006,7 @@ parse_git_pr() {
       ;;
   esac
 
-  cache_dir="${TMPDIR:-/tmp}/bash-pr-prompt"
+  cache_dir="${BASH_PR_PROMPT_CACHE_DIR:-${TMPDIR:-/tmp}/bash-pr-prompt}"
   if [ ! -d "$cache_dir" ]; then
     mkdir -p "$cache_dir" 2>/dev/null || return 0
   fi
@@ -1943,45 +2055,37 @@ parse_git_pr() {
     fi
   fi
 
-  # gh_hostname is already defined above and handles both SSH and HTTPS remotes.
-  host=$(gh_hostname 2>/dev/null)
-  lookup_succeeded=0
-  if [ -n "$host" ]; then
-    if pr_info=$(GH_HOST="$host" gh pr list --head "$branch" --state all \
-      --limit 100 --json number,url,state \
-      --jq 'if length == 0 then "" else (map(select(.state == "OPEN")) + map(select(.state != "OPEN"))) | .[0] | "\(.number)\t\(.url)\t\(.state)" end' \
-      2>/dev/null); then
-      lookup_succeeded=1
-    fi
+  # The cache is intentionally stale-while-revalidate: render the last known
+  # value immediately and let a detached process refresh it for the next
+  # prompt. A missing cache is shown as unknown rather than as a false "no PR".
+  _bash_prompt_pr_schedule_refresh "$repo_root" "$branch" "$cache_file" "$cache_dir"
+  if [ -n "$cached_number" ] && [ -n "$cached_url" ]; then
+    _bash_prompt_pr_status "${cached_state:-OPEN}" "$cached_url" "$cached_number"
   else
-    if pr_info=$(gh pr list --head "$branch" --state all --limit 100 \
-      --json number,url,state \
-      --jq 'if length == 0 then "" else (map(select(.state == "OPEN")) + map(select(.state != "OPEN"))) | .[0] | "\(.number)\t\(.url)\t\(.state)" end' \
-      2>/dev/null); then
-      lookup_succeeded=1
+    _bash_prompt_pr_status REFRESHING
+  fi
+}
+
+parse_git_pr() {
+  local profile_start profile_end elapsed_ns status
+
+  if [ "${BASH_PR_PROMPT_PROFILE:-0}" = 1 ]; then
+    profile_start=$(_bash_prompt_clock_ns)
+  fi
+
+  _parse_git_pr
+  status=$?
+
+  if [ "${BASH_PR_PROMPT_PROFILE:-0}" = 1 ] &&
+    [[ "$profile_start" =~ ^[0-9]+$ ]]; then
+    profile_end=$(_bash_prompt_clock_ns)
+    if [[ "$profile_end" =~ ^[0-9]+$ ]] && (( profile_end >= profile_start )); then
+      elapsed_ns=$((profile_end - profile_start))
+      _bash_prompt_profile_log parse_git_pr "$elapsed_ns"
     fi
   fi
 
-  IFS=$'\t' read -r pr_number pr_url pr_state <<< "$pr_info"
-  # A failed refresh may be a temporary network/authentication problem. Keep
-  # showing a previously known PR rather than replacing it with a false miss.
-  if [ "$lookup_succeeded" -eq 0 ] &&
-    [ -n "$cached_number" ] && [ -n "$cached_url" ]; then
-    pr_number="$cached_number"
-    pr_url="$cached_url"
-    pr_state="${cached_state:-OPEN}"
-  fi
-  # Cache successful lookups and genuine misses for the normal TTL. Retry
-  # failed lookups sooner so a transient proxy/authentication problem cannot
-  # hide a PR for the full normal TTL.
-  if [ "$lookup_succeeded" -eq 0 ]; then
-    cache_status=failure
-  else
-    cache_status=ok
-  fi
-  printf '%s\n%s\n%s\n%s\n%s\n' "$now" "$pr_number" "$pr_url" "$pr_state" "$cache_status" > "$cache_file" 2>/dev/null || return 0
-
-  _bash_prompt_pr_status "${pr_state:-NONE}" "$pr_url" "$pr_number"
+  return "$status"
 }
 
 rmgradlecache() {
