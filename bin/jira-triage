@@ -56,9 +56,9 @@ MODES = {
         "columns": ["key", "component", "status", "type", "summary"],
     },
     "run": {
-        "title": "RUN_TERMINAL_SDK",
+        "title": "RUN_TERMINAL_CHECKOUT_EXP",
         "jql": (
-            f"project = RUN_TERMINAL_SDK AND {STATUS_EXCLUSION} "
+            f"project = RUN_TERMINAL_CHECKOUT_EXP AND {STATUS_EXCLUSION} "
             "ORDER BY updated DESC"
         ),
         "columns": ["key", "component", "status", "type", "assignee", "summary"],
@@ -404,8 +404,20 @@ def prompt_for_epic_link(stdscr, ticket):
     return epic_key
 
 
-def add_comment(ticket_key, comment_body):
-    comment_body = re.sub(r"@(\w+)", r"[~\1]", comment_body)
+def format_comment_body(comment_body, assignee=None):
+    if re.search(r"@assignee\b", comment_body):
+        if is_unassigned(assignee):
+            raise ValueError("@assignee cannot be used for an unassigned ticket")
+        comment_body = re.sub(
+            r"@assignee\b",
+            lambda _: f"[~{assignee}]",
+            comment_body,
+        )
+    return re.sub(r"@(\w+)", r"[~\1]", comment_body)
+
+
+def add_comment(ticket_key, comment_body, assignee=None):
+    comment_body = format_comment_body(comment_body, assignee=assignee)
     jira_post(f"/rest/api/2/issue/{ticket_key}/comment", {"body": comment_body})
 
 
@@ -793,7 +805,8 @@ def prompt_for_comment(stdscr, header=None):
     curses.endwin()
     if header:
         print(header)
-    print("Enter comment (Enter to skip, Ctrl-C to cancel, two blank lines to submit):")
+    print("Enter comment (use @assignee to mention each ticket's assignee):")
+    print("Enter to skip, Ctrl-C to cancel, two blank lines to submit:")
     lines = []
     blank_count = 0
     try:
@@ -1189,7 +1202,11 @@ def show_description_screen(stdscr, tickets, cursor, mode_config, update_jobs):
             stdscr = _restore_curses()
             if comment_text:
                 try:
-                    add_comment(ticket["key"], comment_text)
+                    add_comment(
+                        ticket["key"],
+                        comment_text,
+                        assignee=ticket.get("assignee"),
+                    )
                     _comment_cache.pop(ticket["key"], None)
                     show_message(stdscr, f"Comment added to {ticket['key']}.")
                 except Exception as e:
@@ -1548,18 +1565,41 @@ def curses_main(stdscr, mode_config):
                 comment_text = prompt_for_comment(stdscr, header=f"Comment on: {keys_preview}")
                 stdscr = _restore_curses()
                 if comment_text:
-                    failed = []
-                    for i, t in enumerate(targets):
-                        try:
-                            with_status(stdscr, f"Commenting on {t['key']} ({i+1}/{n})...", lambda tk=t["key"]: add_comment(tk, comment_text))
-                            _comment_cache.pop(t["key"], None)
-                        except Exception as e:
-                            failed.append((t["key"], e))
-                    if failed:
-                        show_message(stdscr, f"Failed to comment on {len(failed)}/{n} ticket(s).")
+                    unassigned = [
+                        t["key"]
+                        for t in targets
+                        if re.search(r"@assignee\b", comment_text)
+                        and is_unassigned(t.get("assignee"))
+                    ]
+                    if unassigned:
+                        keys = ", ".join(unassigned[:5])
+                        if len(unassigned) > 5:
+                            keys += f" (+{len(unassigned) - 5} more)"
+                        show_message(
+                            stdscr,
+                            f"Cannot use @assignee; these ticket(s) are unassigned: {keys}.",
+                        )
                     else:
-                        show_message(stdscr, f"Comment added to {n} ticket(s).")
-                    selected.clear()
+                        failed = []
+                        for i, t in enumerate(targets):
+                            try:
+                                with_status(
+                                    stdscr,
+                                    f"Commenting on {t['key']} ({i+1}/{n})...",
+                                    lambda ticket=t: add_comment(
+                                        ticket["key"],
+                                        comment_text,
+                                        assignee=ticket.get("assignee"),
+                                    ),
+                                )
+                                _comment_cache.pop(t["key"], None)
+                            except Exception as e:
+                                failed.append((t["key"], e))
+                        if failed:
+                            show_message(stdscr, f"Failed to comment on {len(failed)}/{n} ticket(s).")
+                        else:
+                            show_message(stdscr, f"Comment added to {n} ticket(s).")
+                        selected.clear()
 
         elif key == ord("a") and "assignee" in columns:
             if display_tickets:
