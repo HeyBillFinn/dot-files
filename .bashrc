@@ -559,6 +559,10 @@ setandroidserial() {
   _set_android_serial "$1" "custom"
 }
 
+setandroidserialsamsung() {
+  _set_android_serial "RFGL838YN8X" "Samsung"
+}
+
 setandroidserials710() {
   _set_android_serial "f4c941aa" "S710"
 }
@@ -575,16 +579,16 @@ setandroidserialwpe() {
   _set_android_serial "f85e6a55" "WPE"
 }
 
-setandroidserialv660pA13() {
+setandroidserialv660p() {
   _set_android_serial "713-363-464" "V660P A13"
-}
-
-setandroidserialv660pA10() {
-  _set_android_serial "452-406-077" "V660P A10"
 }
 
 setandroidserialpixel10() {
   _set_android_serial "57260DLCR000FJ" "Pixel 10"
+}
+
+setandroidserialt600() {
+  _set_android_serial "f3d451ba" "T600"
 }
 
 whichandroidserial() {
@@ -780,6 +784,7 @@ append_pid() {
 adblogcat() {
   type adblogcat
 
+  adb logcat -c
   READER_PID=$(_adbreaderpid)
   UPDATER_PID=$(_adbupdaterpid)
   STANDALONE_PID=$(_adbstandalonepid)
@@ -2430,7 +2435,20 @@ curlreaderlist() {
 }
 
 curlreaderget() {
-  curl -H "Stripe-Version: 2025-05-28.basil;" ${STRIPE_ACCOUNT_HEADER:+-H "Stripe-Account: $STRIPE_ACCOUNT_HEADER"} -s "https://api.stripe.com/v1/terminal/readers/$READER_ID" -u "$SECRET_KEY":
+  curl -H "Stripe-Version: 2026-03-25.preview;" ${STRIPE_ACCOUNT_HEADER:+-H "Stripe-Account: $STRIPE_ACCOUNT_HEADER"} -s "https://api.stripe.com/v1/terminal/readers/$READER_ID" -u "$SECRET_KEY":
+}
+
+curlreaderprintcontent() {
+  if [ "$#" -ne 1 ]; then
+    echo "Usage: curlreaderprintcontent <filename>"
+    return 1
+  fi
+
+  curl -s ${STRIPE_ACCOUNT_HEADER:+-H "Stripe-Account: $STRIPE_ACCOUNT_HEADER"} \
+    "https://files.stripe.com/v1/terminal/readers/$READER_ID/print_content" \
+    -u "$SECRET_KEY:" \
+    -F type=image \
+    -F "image=@$1"
 }
 
 curlreaderregister() {
@@ -2794,13 +2812,45 @@ curlreadercollectinputsx2() {
 }
 
 curlreadercollectdatamagstripe() {
-  type curlreadercollectdatanfc
-  curl ${STRIPE_ACCOUNT_HEADER:+-H "Stripe-Account: $STRIPE_ACCOUNT_HEADER"} -X POST "https://api.stripe.com/v1/terminal/readers/$READER_ID/collect_data" -u "$SECRET_KEY": -H "Stripe-Version: 2026-03-25.preview;" -d "type"=magstripe
+  local cancellation_args=()
+  if [ "$#" -gt 1 ]; then
+    echo "usage: curlreadercollectdatamagstripe [--disable-customer-cancellation]" >&2
+    return 2
+  fi
+  case "${1:-}" in
+    "") ;;
+    --disable-customer-cancellation)
+      cancellation_args=(-d "collect_data_config[enable_customer_cancellation]=false")
+      ;;
+    *)
+      echo "usage: curlreadercollectdatamagstripe [--disable-customer-cancellation]" >&2
+      return 2
+      ;;
+  esac
+
+  type curlreadercollectdatamagstripe
+  curl ${STRIPE_ACCOUNT_HEADER:+-H "Stripe-Account: $STRIPE_ACCOUNT_HEADER"} -X POST "https://api.stripe.com/v1/terminal/readers/$READER_ID/collect_data" -u "$SECRET_KEY": -H "Stripe-Version: 2026-03-25.preview;" -d "type"=magstripe "${cancellation_args[@]}"
 }
 
 curlreadercollectdatanfc() {
+  local cancellation_args=()
+  if [ "$#" -gt 1 ]; then
+    echo "usage: curlreadercollectdatanfc [--disable-customer-cancellation]" >&2
+    return 2
+  fi
+  case "${1:-}" in
+    "") ;;
+    --disable-customer-cancellation)
+      cancellation_args=(-d "collect_data_config[enable_customer_cancellation]=false")
+      ;;
+    *)
+      echo "usage: curlreadercollectdatanfc [--disable-customer-cancellation]" >&2
+      return 2
+      ;;
+  esac
+
   type curlreadercollectdatanfc
-  curl ${STRIPE_ACCOUNT_HEADER:+-H "Stripe-Account: $STRIPE_ACCOUNT_HEADER"} -X POST "https://api.stripe.com/v1/terminal/readers/$READER_ID/collect_data" -u "$SECRET_KEY": -H "Stripe-Version: 2026-03-25.preview;" -d "type"=nfc
+  curl ${STRIPE_ACCOUNT_HEADER:+-H "Stripe-Account: $STRIPE_ACCOUNT_HEADER"} -X POST "https://api.stripe.com/v1/terminal/readers/$READER_ID/collect_data" -u "$SECRET_KEY": -H "Stripe-Version: 2026-03-25.preview;" -d "type"=nfc_uid "${cancellation_args[@]}"
 }
 
 curlreadercollectinputsbacktoback() {
@@ -3123,10 +3173,17 @@ curlreadersetupintent() {
 }
 
 #alias saydone="say done window \$(tmux display-message -p -F '#{window_index}' -t \"$TMUX_PANE\") exit code $?"
-saydone() {
-  exitCode=$?
+say_done() {
+  local exit_code=$?
+  local window
   window=$(tmux display-message -p -F '#{window_index}' -t "$TMUX_PANE")
-  say done win $window "$@" exit code $exitCode &
+  say done win "$window" "$@" exit code "$exit_code" &
+  return "$exit_code"
+}
+
+# Keep the original spelling working for existing shortcuts.
+saydone() {
+  say_done "$@"
 }
 
 sayready() {
@@ -3192,13 +3249,54 @@ alias protoassemble='type protoassemble; ./gradlew --configuration-cache :proto:
 alias gradleclearconfigurationcache='type gradleclearconfigurationcache; rm -rf .gradle/configuration-cache'
 alias appinstalldebug='type appinstalldebug; ./gradlew --configuration-cache :terminalapp:application:installDebug && adb shell am start -n com.stripe.terminal.testapp/.MainActivity; saydone install debug'
 alias appreinstalldebug='type appreinstalldebug; adb install -t ./terminalapp/application/build/outputs/apk/debug/application-debug.apk && appstart'
-alias readerassembledebugupdaterandreader='type readerassembledebugupdaterandreader; readerassembledebugupdater && readerassembledebugreader'
-alias readerassembledebugupdater='type readerassembledebugupdater; ./gradlew --configuration-cache :updater:application:assembleDebug; saydone assembling updater'
-alias readerassembledebugreader='type readerassembledebugreader; ./gradlew --configuration-cache :reader:application:assembleDebug; saydone assembling reader'
-alias readerassembleverifoneupdaterandreader='type readerassembleverifoneupdaterandreader; readerassembleverifoneupdater && readerassembleverifonereader'
-alias readerassembleverifoneupdater='type readerassembleverifoneupdater; ./gradlew --configuration-cache :updater:application:assembleVerifoneDebug; saydone assembling verifone updater'
-alias readerassembleverifonereader='type readerassembleverifonereader; ./gradlew --configuration-cache :reader:application:assembleVerifoneDebug; saydone assembling verifone reader'
-alias readerassemblereleasereader='type readerassemblereleasereader; ./gradlew --configuration-cache :reader:application:assembleRelease; saydone'
+_gradle() {
+  local gradle_command=grcc
+  if [ "${1:-}" = "--clean" ]; then
+    gradle_command=grclean
+    shift
+  fi
+  "$gradle_command" "$@"
+}
+
+readerassembledebugupdaterandreader() {
+  type readerassembledebugupdaterandreader
+  readerassembledebugupdater "$@" && readerassembledebugreader "$@"
+}
+
+readerassembledebugupdater() {
+  type readerassembledebugupdater
+  _gradle "$@" :updater:application:assembleDebug
+  say_done assembling updater
+}
+
+readerassembledebugreader() {
+  type readerassembledebugreader
+  _gradle "$@" :reader:application:assembleDebug
+  say_done assembling reader
+}
+
+readerassembleverifoneupdaterandreader() {
+  type readerassembleverifoneupdaterandreader
+  readerassembleverifoneupdater "$@" && readerassembleverifonereader "$@"
+}
+
+readerassembleverifoneupdater() {
+  type readerassembleverifoneupdater
+  _gradle "$@" :updater:application:assembleVerifoneDebug
+  say_done assembling verifone updater
+}
+
+readerassembleverifonereader() {
+  type readerassembleverifonereader
+  _gradle "$@" :reader:application:assembleVerifoneDebug
+  say_done assembling verifone reader
+}
+
+readerassemblereleasereader() {
+  type readerassemblereleasereader
+  _gradle "$@" :reader:application:assembleRelease
+  say_done assembling reader release
+}
 alias boundson='adb shell setprop debug.layout true; adb shell service call activity 1599295570 > /dev/null'
 alias boundsoff='adb shell setprop debug.layout false ; adb shell service call activity 1599295570 > /dev/null'
 alias appinstallhandoff='type appinstallhandoff; ./gradlew --configuration-cache :terminalapp:application:installhandoff; say done install handoff'
@@ -3217,29 +3315,112 @@ alias adbreinstallapp='type adbreinstallapp; adbinstallhandoff && adb shell am s
 
 alias readerreinstalllatest='type readerreinstalllatest; APK_ROOT_DIR=$(find /Users/billfinn/stripe/reader-apks/ -maxdepth 1 -type d | grep "2\.[0-9][0-9]" | sort | tail -n 1); echo $APK_ROOT_DIR; adb install -t $APK_ROOT_DIR/com.stripe.updater-bbpos-debug.apk && adb install -t $APK_ROOT_DIR/com.stripe.reader-bbpos-debug.apk'
 alias readerreinstallapp='type readerreinstallapp; adb install -t ./terminalapp/application/build/outputs/apk/debug/application-debug.apk && adb shell am start -n com.stripe.terminal.testapp/.MainActivity; saydone installing_app'
-alias readerreinstallreader='type readerreinstallreader; adb install ./reader/application/build/outputs/apk/bbpos/debug/com.stripe.reader-bbpos-debug.apk; saydone installing_reader'
-alias readerreinstallupdater='type readerreinstallupdater; adb install ./updater/application/build/outputs/apk/bbpos/debug/com.stripe.updater-bbpos-debug.apk; saydone installing_updater'
-alias readerreinstallupdaterandreader='readerreinstallupdater && readerreinstallreader'
+readerreinstallreader() {
+  type readerreinstallreader
+  adb install ./reader/application/build/outputs/apk/bbpos/debug/com.stripe.reader-bbpos-debug.apk
+  say_done installing_reader
+}
 
-alias readerreinstallverifonereader='type readerreinstallverifonereader; adb install -d ./reader/application/build/outputs/apk/verifone/debug/com.stripe.reader-verifone-debug.apk; saydone installing_verifone_reader'
-alias readerreinstallverifoneupdater='type readerreinstallverifoneupdater; adb install -d ./updater/application/build/outputs/apk/verifone/debug/com.stripe.updater-verifone-debug.apk; saydone installing_verifone_updater'
-alias readerreinstallverifoneupdaterandreader='readerreinstallverifoneupdater && readerreinstallverifonereader'
+readerreinstallupdater() {
+  type readerreinstallupdater
+  adb install ./updater/application/build/outputs/apk/bbpos/debug/com.stripe.updater-bbpos-debug.apk
+  say_done installing_updater
+}
 
-alias standaloneassemble='type standaloneassemble; ./gradlew --configuration-cache :standalonepos:application:assembleDebug ; saydone'
+readerreinstallupdaterandreader() {
+  type readerreinstallupdaterandreader
+  readerreinstallupdater && readerreinstallreader
+}
+
+readerreinstallverifonereader() {
+  type readerreinstallverifonereader
+  adb install -d ./reader/application/build/outputs/apk/verifone/debug/com.stripe.reader-verifone-debug.apk
+  say_done installing_verifone_reader
+}
+
+readerreinstallverifoneupdater() {
+  type readerreinstallverifoneupdater
+  adb install -d ./updater/application/build/outputs/apk/verifone/debug/com.stripe.updater-verifone-debug.apk
+  say_done installing_verifone_updater
+}
+
+readerreinstallverifoneupdaterandreader() {
+  type readerreinstallverifoneupdaterandreader
+  readerreinstallverifoneupdater && readerreinstallverifonereader
+}
+
 alias standaloneinstallDebug='type standaloneinstallDebug; ./gradlew --configuration-cache :standalonepos:application:installDebug ; saydone'
-alias standalonereinstall='type standalonereinstall; adb install -d ./standalonepos/application/build/outputs/apk/debug/application-debug.apk; saydone'
 
-alias terminalandroidassemble='type terminalandroidassemble; ./gradlew --configuration-cache :standalonepos:android:assembleDebug ; saydone'
+standaloneassemble() {
+  type standaloneassemble
+  _gradle "$@" :standalonepos:application:assembleDebug
+  say_done assembling standalone
+}
+
+standalonereinstall() {
+  type standalonereinstall
+  adb install -d ./standalonepos/application/build/outputs/apk/debug/application-debug.apk
+  say_done installing_standalone
+}
+
+standalonebuild() {
+  type standalonebuild
+  standaloneassemble "$@" &&
+    standalonereinstall &&
+    say_done building_standalone
+}
+
+unalias terminalandroidassemble terminalandroidbuild 2>/dev/null || true
+
+terminalandroidassemble() {
+  type terminalandroidassemble
+  _gradle "$@" :standalonepos:android:assembleDebug
+  say_done assembling_terminal_android
+}
+
 alias terminalandroidreinstall='type terminalandroidreinstall; adb install -d ./standalonepos/android/build/outputs/apk/debug/android-debug.apk && terminalandroidappstart; saydone'
-alias terminalandroidbuild='terminalandroidassemble && terminalandroidreinstall'
-alias terminalandroidappstart='type terminalandroidappstart; adb shell am start -n com.stripe.standalonepos.android.debug/com.stripe.standalone.android.MainActivity'
+
+terminalandroidbuild() {
+  type terminalandroidbuild
+  terminalandroidassemble "$@" && terminalandroidreinstall
+}
+
+unalias terminalandroidappstart 2>/dev/null || true
+terminalandroidappstart() {
+  type terminalandroidappstart
+  adb shell am start -n com.stripe.standalonepos.android.debug/com.stripe.standalone.android.MainActivity
+}
 
 alias readerbuildapp='type readerbuildapp; ./gradlew --configuration-cache :terminalapp:application:installHandoff; adb shell am start -n com.stripe.terminal.testapp/.MainActivity; saydone installing app'
 alias readerstartupdater='type readerstartupdater; adb shell am start -n com.stripe.updater/.MainActivity'
 
-alias readerbuildupdater='type readerbuildupdater; readerassembledebugupdater && readerreinstallupdater; saydone building_updater'
-alias readerbuildreader='type readerbuildreader; readerassembledebugreader && readerreinstallreader; saydone building_reader'
-alias readerbuildupdaterandreader='type readerbuildupdaterandreader; readerbuildupdater && readerbuildreader'
+readerbuildupdater() {
+  type readerbuildupdater
+  readerassembledebugupdater "$@" &&
+    readerreinstallupdater
+}
+
+readerbuildreader() {
+  type readerbuildreader
+  readerassembledebugreader "$@" &&
+    readerreinstallreader
+}
+
+readerbuildupdaterandreader() {
+  type readerbuildupdaterandreader
+  readerbuildupdater "$@" && readerbuildreader "$@"
+}
+
+readerbuild() {
+  type readerbuild
+  readerbuildupdaterandreader "$@"
+}
+
+readerbuildverifone() {
+  type readerbuildverifone
+  readerassembleverifoneupdaterandreader "$@" &&
+    readerreinstallverifoneupdaterandreader
+}
 
 alias readerbuildupdaterandreaderrelease='type readerbuildupdaterandreaderrelease; ./gradlew :updater:application:assembleRelease && apksigner sign --ks $HOME/stripe/android/debug.keystore --ks-pass pass:android ./updater/application/build/outputs/apk/bbpos/release/com.stripe.updater-bbpos-release-unsigned.apk && adb install ./updater/application/build/outputs/apk/bbpos/release/com.stripe.updater-bbpos-release-unsigned.apk ; saydone building_updater && ./gradlew :reader:application:assembleRelease && apksigner sign --ks $HOME/stripe/android/debug.keystore --ks-pass pass:android ./reader/application/build/outputs/apk/bbpos/release/com.stripe.reader-bbpos-release-unsigned.apk && adb install ./reader/application/build/outputs/apk/bbpos/release/com.stripe.reader-bbpos-release-unsigned.apk; saydone building_reader'
 
@@ -3416,8 +3597,28 @@ alias jirareportedbyme='ensure_sc2fa && jira list --query="reporter=currentUser(
 alias jiramyopenreportedtickets='ensure_sc2fa && jira list --query="reporter=currentUser() AND resolution = Unresolved AND status != \"Won'\''t Fix\" ORDER BY updated ASC"'
 alias jiramyopentickets='ensure_sc2fa && jira list --query="assignee=currentUser() AND resolution = Unresolved AND status != \"Won'\''t Fix\" ORDER BY updated ASC" --queryfields=status,updated,summary,customfield_10002,issuetype'
 alias jiramyopenstaletickets='ensure_sc2fa && jira list --query="assignee=currentUser() AND updated <= -14d AND resolution = Unresolved AND status != \"Won'\''t Fix\" ORDER BY updated ASC" --queryfields=status,updated,summary,customfield_10002,issuetype'
-alias grcc='type grcc; ./gradlew --configuration-cache'
-alias grclean='type grclean; ./gradlew --no-build-cache --rerun-tasks'
+grcc() {
+  type grcc
+  ./gradlew --configuration-cache "$@"
+}
+
+grpcdotnetserve() {
+  if [[ "${PWD%/}" != */dotnet/terminalsdk ]]; then
+    echo "grpcdotnetserve: run from dotnet/terminalsdk first (try: cd dotnet/terminalsdk)" >&2
+    return 1
+  fi
+
+  dotnet run --project grpc-sdk-api/TerminalSdk.GrpcServer --framework net8.0 "$@"
+}
+
+grpcapp() {
+  grcc :grpc-sdk-api:application:run "$@"
+}
+
+grclean() {
+  type grclean
+  ./gradlew --no-build-cache --rerun-tasks "$@"
+}
 
 # Paparazzi screenshot recording shortcuts. Gradle options such as
 # --tests can be passed after the preset, for example:
