@@ -342,6 +342,7 @@ alias readergenerateregistrationcode='./scripts/device-owner/reader-control.sh g
 alias clauded='claude --dangerously-skip-permissions'
 alias cl='claude --dangerously-skip-permissions'
 alias cod='codex --approve-for-me'
+alias codfast='codex --approve-for-me -m gpt-6-luna -c model_reasoning_effort="low"'
 
 
 create_devbox() {
@@ -3870,7 +3871,7 @@ celeryprod()
 if [ -d "$HOME/bin" ] ; then
     PATH="$HOME/bin:$PATH"
 fi
-PATH="$PATH:~/dot-files/bin"
+PATH="$PATH:$HOME/dot-files/bin"
 export ANDROID_HOME="$HOME/Library/Android/sdk"
 export ANDROID_SDK_ROOT="$ANDROID_HOME"
 export ANDROID_BUILD_TOOLS_VERSION="$(ls $ANDROID_HOME/build-tools | tail -1)"
