@@ -4,7 +4,7 @@ set -euo pipefail
 
 # Override these with environment variables when needed, for example:
 #   ANDROID_AVD_NAME=my-avd ./android-emulator.sh
-SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/Users/billfinn/Library/Android/sdk}}"
+SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
 AVD_NAME="${ANDROID_AVD_NAME:-pixel-api-35}"
 API_LEVEL="${ANDROID_API_LEVEL:-35}"
 EMULATOR_PORT="${ANDROID_EMULATOR_PORT:-5554}"

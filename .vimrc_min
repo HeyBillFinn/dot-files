@@ -123,7 +123,6 @@ nnoremap n nzz
 nnoremap N Nzz
 
 
-nnoremap ,z :silent exec system('za-fix-style ' . expand("%:p") . ' > /dev/null') <Bar> e <cr>
 
 " nnoremap <c-j> :m .+1<CR>
 " nnoremap <c-k> :m .-2<CR>

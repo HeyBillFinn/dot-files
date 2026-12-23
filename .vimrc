@@ -83,18 +83,11 @@ nmap <F5> <Plug>(ale_fix)
 nmap <F8> <Plug>(ale_previous_wrap)
 nmap <F9> <Plug>(ale_next_wrap)
 nnoremap ,r :ALEFix RemoveUnusedImportsPy <bar> e<CR>
-nnoremap ,z :ALEFix ZaFixStyle <bar> e<CR>
 nnoremap ,F :ALEFix ClangFormat <bar> e<CR>
 
 function RemoveUnusedImportsPy(buffer)
   let l:filePath = expand("#" . a:buffer . ":p")
   exec system('isort -sl ' . l:filePath . ' > /dev/null && autoflake --remove-all-unused-imports --in-place ' . l:filePath . ' > /dev/null && isort ' . l:filePath . ' > /dev/null')
-  return 0
-endfunction
-
-function ZaFixStyle(buffer)
-  let l:filePath = expand("#" . a:buffer . ":p")
-  exec system('za-fix-style ' . l:filePath . '> /dev/null')
   return 0
 endfunction
 
@@ -104,9 +97,7 @@ function ClangFormat(buffer)
   return 0
 endfunction
 
-let g:ale_python_black_executable = '/home/vagrant/local/venv36/bin/black'
 let g:ale_fixers = { '*': ['remove_trailing_lines', 'trim_whitespace'], 'python': ['isort', 'black'], 'javascript': ['eslint'] }
-let g:ale_python_flake8_executable = '/home/vagrant/local/venv/bin/flake8'
 
 " let g:ale_enabled = 0
 let g:ale_linters = { 'python': ['flake8'], 'javascript': ['eslint'], 'ruby': ['rubocop'] }
@@ -126,7 +117,6 @@ let g:ale_ruby_rubocop_executable = 'bundle'
 " let g:syntastic_python_checkers = ['flake8']
 " " Allow Syntastic to find eslint
 " let $PATH .= ':' . getcwd() . '/node_modules/.bin'
-" let $PATH .= ':/home/vagrant/local/node-linux-x64/bin'
 " let g:syntastic_mode_map = {
 "       \ "mode": "passive",
 "       \ "active_filetypes": [],

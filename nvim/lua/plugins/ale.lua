@@ -3,13 +3,11 @@ return {
     "dense-analysis/ale",
     event = { "BufReadPre", "BufNewFile" },
     config = function()
-      vim.g.ale_python_black_executable = '/home/vagrant/local/venv36/bin/black'
       vim.g.ale_fixers = {
         ['*'] = {'remove_trailing_lines', 'trim_whitespace'},
         python = {'isort', 'black'},
         javascript = {'eslint'},
       }
-      vim.g.ale_python_flake8_executable = '/home/vagrant/local/venv/bin/flake8'
       vim.g.ale_linters = {
         python = {'flake8'},
         javascript = {'eslint'},
@@ -27,12 +25,6 @@ return {
         return 0
       end
 
-      local function za_fix_style(buffer)
-        local file_path = vim.fn.expand("#" .. buffer .. ":p")
-        vim.fn.system('za-fix-style ' .. file_path .. '> /dev/null')
-        return 0
-      end
-
       local function clang_format(buffer)
         local file_path = vim.fn.expand("#" .. buffer .. ":p")
         vim.fn.system('clang-format -i ' .. file_path .. '> /dev/null')
@@ -43,16 +35,11 @@ return {
         remove_unused_imports_py(vim.fn.bufnr())
       end, {})
 
-      vim.api.nvim_create_user_command("ZaFixStyle", function()
-        za_fix_style(vim.fn.bufnr())
-      end, {})
-
       vim.api.nvim_create_user_command("ClangFormat", function()
         clang_format(vim.fn.bufnr())
       end, {})
 
       vim.keymap.set("n", ",r", ":RemoveUnusedImportsPy<bar>e<CR>")
-      vim.keymap.set("n", ",z", ":ZaFixStyle<bar>e<CR>")
       vim.keymap.set("n", ",F", ":ClangFormat<bar>e<CR>")
 
       vim.api.nvim_create_augroup("ALEProgress", { clear = true })

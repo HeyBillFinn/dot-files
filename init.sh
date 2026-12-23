@@ -1,25 +1,27 @@
-#! /bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-# Symlink nvim config
-ln -sf /Users/billfinn/dot-files/nvim /Users/billfinn/.config/nvim
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+targets=("$HOME/.config/nvim" "$HOME/.inputrc" "$HOME/.tmux.conf")
+sources=("$root/nvim" "$root/.inputrc" "$root/.tmux_min.conf")
 
-# Symlink inputrc
-ln -sf /Users/billfinn/dot-files/.inputrc ~/.inputrc
+# Check all three first. Never follow a directory symlink when creating a link.
+for i in "${!targets[@]}"; do
+  target=${targets[i]}
+  if [[ -L $target && $target -ef ${sources[i]} ]]; then
+    continue
+  fi
+  if [[ -e $target || -L $target ]]; then
+    printf 'Refusing to replace %s. Move it aside and rerun init.sh.\n' "$target" >&2
+    exit 1
+  fi
+done
 
-# Symlink tmux
-ln -sf /Users/billfinn/dot-files/.tmux_min.conf ~/.tmux.conf
-
-# Update ~/.bash_profile, so it sources ~/.bashrc
-# # Source ~/.bashrc for interactive shells
-# if [ -f ~/.bashrc ]; then
-#   source ~/.bashrc
-# fi
-
-# Update ~/.bashrc, so it sources dot-files.bashrc
-# [ -f ~/dot-files/.bashrc ] && source ~/dot-files/.bashrc
-
-# brew install tmux
-# brew install fzf
-# brew install gsed
-# brew install gh
-# brew install scrcpy
+mkdir -p "$HOME/.config"
+for i in "${!targets[@]}"; do
+  target=${targets[i]}
+  if [[ ! -L $target ]]; then
+    ln -s "${sources[i]}" "$target"
+    printf 'Linked %s to %s\n' "$target" "${sources[i]}"
+  fi
+done

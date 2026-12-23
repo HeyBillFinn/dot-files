@@ -1,4 +1,4 @@
-#curllocationslist Don't merge
+# shellcheck shell=bash
 set -o vi
 export EDITOR=nvim
 alias vim=nvim
@@ -12,69 +12,9 @@ case "${unameOut}" in
     *)          machine="UNKNOWN:${unameOut}"
 esac
 
-PERSISTENT_HISTORY_FILE="$HOME/dot-files/.persistent_history"
-HISTTIMEFORMAT="%F %T "
-log_bash_persistent_history()
-{
-  [[
-  $(history 1) =~ ^\ *[0-9]+\ +([^\ ]+\ [^\ ]+)\ +(.*)$
-  ]]
-  local date_part="${BASH_REMATCH[1]}"
-  # Replace newlines with blank space and trim trailing spaces
-  local command_part=$(echo "${BASH_REMATCH[2]}" | tr '\n' ' ' | sed -e 's/[[:space:]]*$//')
-  if [ "$command_part" != "$PERSISTENT_HISTORY_LAST" ] && \
-    [[ $command_part != "phgrep "* ]]
-  then
-    if [[ $command_part == "ph "* ]]
-    then
-      parsed_command=$(echo $command_part | awk '{print $2}')
-      command_part=$(_ph_get_command $parsed_command)
-    fi
-    echo $date_part "|" $HOSTNAME "|" $PWD "|" "$command_part" >> $PERSISTENT_HISTORY_FILE
-    export PERSISTENT_HISTORY_LAST="$command_part"
-  fi
-}
-
-# Stuff to do on PROMPT_COMMAND
-run_on_prompt_command()
-{
-  log_bash_persistent_history
-}
-
-_ph_get_command()
-{
-  if [ "$#" -ne 1 ]; then
-    echo "Illegal number of parameters"
-  else
-    if ! [[ $1 =~ ^-?[0-9]+$ ]]; then
-      echo "Illegal non-integer argument."
-    else
-      command=`sed "$1!d" $PERSISTENT_HISTORY_FILE | awk -F "|" '{print $4}'`
-      echo $command
-    fi
-  fi
-}
-
-ph()
-{
-  if [ "$#" -ne 1 ]; then
-    echo "Illegal number of parameters"
-  else
-    command=$(_ph_get_command $1)
-    echo $command
-    eval $command
-  fi
-}
-
-phe()
-{
-  if [ "$#" -ne 1 ]; then
-    echo "Illegal number of parameters"
-  else
-    command=$(_ph_get_command $1)
-    echo $command
-  fi
-}
+DOT_FILES_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# shellcheck source=bash/history.bash
+source "$DOT_FILES_ROOT/bash/history.bash"
 
 mov_to_webm() {
   local width=800
@@ -127,7 +67,7 @@ mov_to_webm() {
 }
 
 mov_to_webm_today() {
-  local prefix="/Users/billfinn/Desktop/Screen Recording $(date +%F)"
+  local prefix="$HOME/Desktop/Screen Recording $(date +%F)"
   local -a logs=()
   local converted=0
   local skipped=0
@@ -270,33 +210,6 @@ mov_to_gif() {
 mov_to_gif_small() {
   ffmpeg -i "$1" -pix_fmt rgb24 -filter:v "fps=10,scale=480:-1:flags=lanczos,setpts=PTS/1.5" "$1.gif"
 }
-
-__fzf_persistent_history__() {
-  local selection
-  selection=$(tac $PERSISTENT_HISTORY_FILE | \
-    fzf --tiebreak=index -d '\|' -n '4..' \
-    --bind 'ctrl-v:execute(echo {} | awk -F "|" '"'"'{print $4}'"'"' > /tmp/fzf_cmd_edit.txt; nvim </dev/tty >/dev/tty 2>&1 /tmp/fzf_cmd_edit.txt; echo $? > /tmp/fzf_nvim_exit_code)+accept')
-
-  if [[ -f /tmp/fzf_nvim_exit_code ]]; then
-    local exit_code=$(cat /tmp/fzf_nvim_exit_code)
-    rm /tmp/fzf_nvim_exit_code
-    if [[ $exit_code -eq 0 ]]; then
-      cat /tmp/fzf_cmd_edit.txt
-      rm /tmp/fzf_cmd_edit.txt
-    else
-      rm -f /tmp/fzf_cmd_edit.txt
-      echo ""
-    fi
-  else
-    echo "$selection" | sed "s/[^|]*|[^|]*|[^|]*|[[:space:]]*//";
-  fi
-}
-# Heavily inspired from ~/.fzf/shell/key-bindings.bash
-bind '"\C-x\C-a": vi-movement-mode'
-bind '"\C-x\C-e": shell-expand-line'
-bind '"\C-x\C-r": redraw-current-line'
-bind '"\C-x^": history-expand-line'
-bind '"\C-p": "\C-x\C-addi`__fzf_persistent_history__`\C-x\C-e\C-x\C-r\C-x^\C-x\C-a$a\C-m"'
 
 sed_command() {
   if [[ $machine == 'Mac' ]]; then
@@ -1330,7 +1243,7 @@ gh_enable_auto_merge()
 }
 
 alias gh_merge_pr='gh pr merge -m -d'
-alias gru='pay gru review --repo stripe-internal/android --base master --all-rules --prompt-dir /Users/billfinn/stripe/mint/pay-server/cibot/llm/prompts/assets/open_ended_review'
+alias gru='pay gru review --repo stripe-internal/android --base master --all-rules --prompt-dir "$HOME/stripe/mint/pay-server/cibot/llm/prompts/assets/open_ended_review"'
 
 gh_image_upload_cleanup() {
   if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--force" ]; }; then
@@ -1519,7 +1432,7 @@ gh_image_upload() (
     fi
   done
 
-  local uploader="$HOME/dot-files/bin/gh-attach"
+  local uploader="$DOT_FILES_ROOT/bin/gh-attach"
   if [ ! -f "$uploader" ]; then
     echo "gh_image_upload: uploader not found: $uploader" >&2
     return 1
@@ -1746,7 +1659,7 @@ gitfixup()
 gitcommitandrebase()
 {
   git commit -m 'tmp'
-  git rebase $@
+  git rebase "$@"
 }
 
 gitcheckoutremotebranch()
@@ -1820,30 +1733,6 @@ gitreapply()
 
 alias nt='nosetests -s --with-progressive --logging-level=INFO'
 
-PROMPT_COMMAND="run_on_prompt_command"
-#  \*(Ps = \*3\*0 \(-> Set foreground color to Black.
-#  \*(Ps = \*3\*1 \(-> Set foreground color to Red.
-#  \*(Ps = \*3\*2 \(-> Set foreground color to Green.
-#  \*(Ps = \*3\*3 \(-> Set foreground color to Yellow.
-#  \*(Ps = \*3\*4 \(-> Set foreground color to Blue.
-#  \*(Ps = \*3\*5 \(-> Set foreground color to Magenta.
-#  \*(Ps = \*3\*6 \(-> Set foreground color to Cyan.
-#  \*(Ps = \*3\*7 \(-> Set foreground color to White.
-#  \*(Ps = \*3\*9 \(-> Set foreground color to default (original).
-#  \*(Ps = \*4\*0 \(-> Set background color to Black.
-#  \*(Ps = \*4\*1 \(-> Set background color to Red.
-#  \*(Ps = \*4\*2 \(-> Set background color to Green.
-#  \*(Ps = \*4\*3 \(-> Set background color to Yellow.
-#  \*(Ps = \*4\*4 \(-> Set background color to Blue.
-#  \*(Ps = \*4\*5 \(-> Set background color to Magenta.
-#  \*(Ps = \*4\*6 \(-> Set background color to Cyan.
-#  \*(Ps = \*4\*7 \(-> Set background color to White.
-#  \*(Ps = \*4\*9 \(-> Set background color to default (original).
-
-if [[ $HOSTNAME == "vagrant"* ]]
-then
-  PS1="\[\033[37m\]\t\[\033[m\]-\[\033[36m\]\u\[\033[m\]@\[\033[32m\]\h:\[\033[33;1m\]\w\[\033[m\]\$ "
-fi
 parse_git_branch() {
   git branch 2> /dev/null | sed -e '/^[^*]/d' -e 's/* \(.*\)/ (\1)/'
 }
@@ -1939,7 +1828,7 @@ _bash_prompt_pr_schedule_refresh() {
   local branch="$2"
   local cache_file="$3"
   local cache_dir="$4"
-  local refresh_script="${BASH_PR_PROMPT_REFRESHER:-$HOME/dot-files/bin/bash-pr-prompt-refresh}"
+  local refresh_script="${BASH_PR_PROMPT_REFRESHER:-$DOT_FILES_ROOT/bin/bash-pr-prompt-refresh}"
   local lock_dir="${cache_file}.lock"
   local profile_file="${BASH_PR_PROMPT_PROFILE_FILE:-$cache_dir/profile.log}"
   local profile_enabled="${BASH_PR_PROMPT_PROFILE:-0}"
@@ -3309,7 +3198,7 @@ alias adbreinstallapp='type adbreinstallapp; adbinstallhandoff && adb shell am s
 # alias adbbuildapp='type adbbuildapp; ./gradlew :terminalapp:application:assembleDebug && adbreinstallapp'
 
 
-alias readerreinstalllatest='type readerreinstalllatest; APK_ROOT_DIR=$(find /Users/billfinn/stripe/reader-apks/ -maxdepth 1 -type d | grep "2\.[0-9][0-9]" | sort | tail -n 1); echo $APK_ROOT_DIR; adb install -t $APK_ROOT_DIR/com.stripe.updater-bbpos-debug.apk && adb install -t $APK_ROOT_DIR/com.stripe.reader-bbpos-debug.apk'
+alias readerreinstalllatest='type readerreinstalllatest; APK_ROOT_DIR=$(find "$HOME/stripe/reader-apks/" -maxdepth 1 -type d | grep "2\.[0-9][0-9]" | sort | tail -n 1); echo $APK_ROOT_DIR; adb install -t $APK_ROOT_DIR/com.stripe.updater-bbpos-debug.apk && adb install -t $APK_ROOT_DIR/com.stripe.reader-bbpos-debug.apk'
 alias readerreinstallapp='type readerreinstallapp; adb install -t ./terminalapp/application/build/outputs/apk/debug/application-debug.apk && adb shell am start -n com.stripe.terminal.testapp/.MainActivity; saydone installing_app'
 readerreinstallreader() {
   type readerreinstallreader
@@ -3424,7 +3313,6 @@ alias readerbuildall='type readerbuildall; readerbuildupdater && readerbuildread
 alias readerbuildreaderandapp='type readerbuildreaderandapp; readerbuildreader && readerbuildapp'
 alias grsdkpublishlocal='find ~/.gradle/caches/ -name "*stripe*SNAPSHOT" -exec rm -rvf {} \; ; rm -rvf ~/.m2/repository/com/stripe/stripeterminal* && grsdkclean && ./gradlew terminalsdk:publishAllLocal -PVERSION_NAME=SNAPSHOT --info'
 alias disablebracketedpaste='printf "\e[?2004l"'
-alias phgrep='cat $PERSISTENT_HISTORY_FILE|grep --color -n -a'
 alias ag='ack-grep --ignore-dir dist --ignore-file=ext:patch'
 alias agt='find . -name "*.py" -type f | xargs ls -tr1 | xargs ag '
 alias k='fc -s'
@@ -3565,7 +3453,6 @@ alias filenamedate='date +%Y-%m-%d_%H%M%SZ'
 alias grsdkclean='./gradlew terminalsdk:internal:models:clean terminalsdk:external:clean terminalsdk:internal:common:clean terminalsdk:core:clean terminalsdk:cots:clean terminalsdk:handoffclient:clean terminalsdk:default:clean terminalapp:application:clean'
 # alias grsdkpublish='./gradlew terminalsdk:internal:models:publishToMavenLocal -PVERSION_NAME=SNAPSHOT && ./gradlew terminalsdk:external:publishToMavenLocal -PVERSION_NAME=SNAPSHOT && ./gradlew terminalsdk:internal:common:publishToMavenLocal -PVERSION_NAME=SNAPSHOT && ./gradlew terminalsdk:core:publishToMavenLocal -PVERSION_NAME=SNAPSHOT && ./gradlew terminalsdk:cots:publishToMavenLocal -PVERSION_NAME=SNAPSHOT && ./gradlew terminalsdk:handoffclient:publishToMavenLocal -PVERSION_NAME=SNAPSHOT && ./gradlew terminalsdk:default:publishToMavenLocal -PVERSION_NAME=SNAPSHOT'
 alias grappbuild='./gradlew :terminalapp:application:assembleDebug'
-# alias watchci='type watchci; ensure_sc2fa && watch -n 30 -e -c /Users/billfinn/dot-files/bin/pay_ci_passed.py $(git rev-parse HEAD)'
 alias jirareportedbyme='ensure_sc2fa && jira list --query="reporter=currentUser() order by updated asc"'
 
 alias jiramyopenreportedtickets='ensure_sc2fa && jira list --query="reporter=currentUser() AND resolution = Unresolved AND status != \"Won'\''t Fix\" ORDER BY updated ASC"'
@@ -3748,7 +3635,7 @@ checkmerged()
   else
     PR_NUMBER=$(gh pr view --json number -q .number)
   fi
-  ensure_sc2fa && watch -n 30 -e -c /Users/billfinn/dot-files/bin/pr_merged_passed.py $PR_NUMBER
+  ensure_sc2fa && watch -n 30 -e -c "$DOT_FILES_ROOT/bin/pr_merged_passed.py" "$PR_NUMBER"
 }
 
 watchci()
@@ -3758,9 +3645,7 @@ watchci()
   #else
   #  REF=$(git rev-parse HEAD)
   #fi
-  #ensure_sc2fa && watch -n 30 -e -c /Users/billfinn/dot-files/bin/pay_ci_passed.py $REF
-  #ensure_sc2fa && watch -n 30 -e -c /Users/billfinn/dot-files/bin/pay_ci_passed.py "$@"
-  ensure_sc2fa && /Users/billfinn/dot-files/bin/pay_ci_passed.py "$@"
+  ensure_sc2fa && "$DOT_FILES_ROOT/bin/pay_ci_passed.py" "$@"
 }
 ensure_sc2fa()
 {
@@ -3799,33 +3684,33 @@ watchdb()
 {
   watch $'psql -c "select pid,client_addr,client_port as port,substr(query_start::varchar, 1, 18),substr(query, 1, 50),substr(state, 1, 7),substr((now()-query_start)::varchar, 1, 8) as duration from pg_stat_activity where state != \'idle\' order by query_start;" '"$1"' '
 }
-stty -ixon
+[[ -t 0 ]] && stty -ixon
 export VIRTUAL_ENV_DISABLE_PROMPT=1
 
-# set PATH so it includes user's private bin if it exists
-if [ -d "$HOME/bin" ] ; then
-    PATH="$HOME/bin:$PATH"
-fi
-PATH="$PATH:$HOME/dot-files/bin"
-export ANDROID_HOME="$HOME/Library/Android/sdk"
-export ANDROID_SDK_ROOT="$ANDROID_HOME"
-export ANDROID_BUILD_TOOLS_VERSION="$(ls $ANDROID_HOME/build-tools | tail -1)"
-# Prepend a given dir to PATH if not yet in it
-function pathadd() {
-  if [ -d "$1" ] && [[ "$PATH" != *"$1"* ]]; then
-    PATH="$1${PATH:+":$PATH"}"
+pathadd() {
+  if [[ -d $1 && ":$PATH:" != *":$1:"* ]]; then
+    PATH="$1${PATH:+:$PATH}"
     export PATH
   fi
 }
-pathadd $ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION
-pathadd $ANDROID_HOME/platform-tools
-pathadd $ANDROID_HOME/tools
-pathadd $ANDROID_HOME/tools/bin
-pathadd $ANDROID_HOME/emulator
-pathadd $ANDROID_HOME/cmdline-tools/latest/bin/
-pathadd /Users/billfinn/stripe/android/dotnet/.dotnet
-# shopt -s autocd
-# export CDPATH=.:~:~/stripe
+
+pathadd "$HOME/bin"
+if [[ ":$PATH:" != *":$DOT_FILES_ROOT/bin:"* ]]; then
+  export PATH="$PATH:$DOT_FILES_ROOT/bin"
+fi
+export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
+export ANDROID_SDK_ROOT="$ANDROID_HOME"
+if [[ -d $ANDROID_HOME/build-tools ]]; then
+  ANDROID_BUILD_TOOLS_VERSION=$(ls "$ANDROID_HOME/build-tools" | tail -1)
+  export ANDROID_BUILD_TOOLS_VERSION
+  pathadd "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS_VERSION"
+fi
+pathadd "$ANDROID_HOME/platform-tools"
+pathadd "$ANDROID_HOME/tools"
+pathadd "$ANDROID_HOME/tools/bin"
+pathadd "$ANDROID_HOME/emulator"
+pathadd "$ANDROID_HOME/cmdline-tools/latest/bin"
+pathadd "$HOME/stripe/android/dotnet/.dotnet"
 
 kill_gradle () {
   ./gradlew --stop
