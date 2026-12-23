@@ -1,2 +1,27 @@
-.DS_Store
+# Local configuration, credentials, and shell history
 *.persistent_history
+.stripe-android-usernames.txt
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+credentials.json
+cookies.js
+
+# Editor, OS, and browser state
+.DS_Store
+.nvimlog
+*.swp
+*.swo
+.playwright-cli/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/

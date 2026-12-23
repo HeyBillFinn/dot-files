@@ -9,21 +9,12 @@ import sys
 import threading
 import webbrowser
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 
 GITHUB_HOST = "git.corp.stripe.com"
 CST = timezone(timedelta(hours=-6), "CST")
-AUTHORS = (
-    "example-user-3",
-    "reviewer",
-    "example-user-8",
-    "example-user-6",
-    "example-user-1",
-    "billfinn",
-    "example-user-2",
-    "example-user-5",
-    "example-user-10",
-)
+AUTHORS = ()
 UPDATE_GROUPS = (
     ("business_day", "Updated within the past 1 business day"),
     ("week", "Updated in the past week"),
@@ -589,10 +580,20 @@ def curses_main(stdscr):
                 message = f" Refresh failed: {error} "
 
 
+def load_authors():
+    path = Path.home() / ".config/dot-files/gh-triage-authors.txt"
+    authors = path.read_text().split() if path.exists() else []
+    if not authors:
+        raise RuntimeError(f"Add one GitHub username per line to {path}")
+    return tuple(dict.fromkeys(authors))
+
+
 def main():
+    global AUTHORS
     try:
+        AUTHORS = load_authors()
         curses.wrapper(curses_main)
-    except RuntimeError as error:
+    except (OSError, RuntimeError) as error:
         print(f"gh-triage: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

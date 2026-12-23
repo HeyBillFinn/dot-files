@@ -95,7 +95,12 @@ autocmd FileType xml,python,javascript,html,java,c setlocal shiftwidth=4 tabstop
 autocmd FileType markdown call AddStripes()
 
 function! AddStripes()
-  setlocal complete+=k dictionary+=/Users/billfinn/dot-files/.stripe-android-usernames.txt iskeyword+=- iskeyword+=/
+  let l:dictionary = expand('~/.config/dot-files/stripe-android-usernames.txt')
+  if filereadable(l:dictionary)
+    setlocal complete+=k
+    execute 'setlocal dictionary+=' . fnameescape(l:dictionary)
+  endif
+  setlocal iskeyword+=- iskeyword+=/
 endfunction
 
 set backspace=indent,eol,start

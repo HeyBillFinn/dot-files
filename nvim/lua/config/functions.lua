@@ -68,8 +68,11 @@ function M.luhn_checksum_digit(str)
 end
 
 function M.add_stripes()
-  vim.opt_local.complete:append('k')
-  vim.opt_local.dictionary:append('/Users/billfinn/dot-files/.stripe-android-usernames.txt')
+  local dictionary = vim.fn.expand('~/.config/dot-files/stripe-android-usernames.txt')
+  if vim.fn.filereadable(dictionary) == 1 then
+    vim.opt_local.complete:append('k')
+    vim.opt_local.dictionary:append(dictionary)
+  end
   vim.opt_local.iskeyword:append('-')
   vim.opt_local.iskeyword:append('/')
 end

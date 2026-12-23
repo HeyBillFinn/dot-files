@@ -709,29 +709,6 @@ type_in_chunks() {
     done
 }
 
-type_foo() {
-  adb shell << 'EOF'
-  text='987411+HeyBillFinn@users.noreply.github.com'
-  len=${#text}
-
-  for i in $(seq 0 $((len - 1))); do
-      char=$(echo "$text" | cut -c$((i+1)))
-
-      if [ "$char" = " " ]; then
-          input text '%s'
-      else
-          input text "$char"
-      fi
-
-      # Random delay between 100-180ms
-      delay=$((RANDOM % 80 + 100))
-
-      # Convert to seconds (e.g., 120 -> 0.120)
-      #sleep 0.0${delay}
-  done
-EOF
-}
-
 alias adblogcatclear='adb logcat -c'
 adblogcattransaction() {
   READER_PID=$(_adbreaderpid)
@@ -3579,34 +3556,12 @@ alias grebase='gfetchdefaultbranch && git rebase $(default_branch)'
 # alias gmain='git fetch origin && git checkout origin/master'
 # alias grebase='gmain && git checkout - && git rebase origin/master'
 alias src='source ~/.bashrc'
-alias sandboxstagingdb='export ZA_SANDBOX_STAGING_DATABASE_URI=`envdir ~/Projects/Angaza/variables.aws summon --ignore-all -f ~/Projects/Angaza/payg-backend/za/secrets.yml -e sandbox -D ENV=sandbox-staging printenv | grep "^DATABASE_URI=" | cut -d "=" -f 2`'
-alias proddb='export ZA_PROD_DATABASE_URI=`cd payg-deploy > /dev/null && summon -e PRODUCTION printenv | grep "^DATABASE_URI=" | cut -d "=" -f 2`'
-alias analyticsdb='export ZA_ANALYTICS_DATABASE_URL=`envdir ~/Projects/Angaza/variables.aws summon -f ~/Projects/Angaza/payg-backend/buildkite/periodic-tasks/check-follower-lag-secrets.yml printenv | grep "^ANALYTICS_FOLLOWER_DATABASE_URL=" | cut -d "=" -f 2`'
-alias exportdb='export ZA_EXPORT_DATABASE_URL=`envdir ~/Projects/Angaza/variables.aws summon -f ~/Projects/Angaza/payg-backend/buildkite/periodic-tasks/check-follower-lag-secrets.yml printenv | grep "^EXPORTS_FOLLOWER_DATABASE_URL=" | cut -d "=" -f 2`'
-alias followerdb='export ZA_FOLLOWER_DATABASE_URL=`cd payg-deploy > /dev/null && summon -e follower printenv | grep "^DATABASE_URI=" | cut -d "=" -f 2`'
-alias heybillfinndb='export ZA_HEYBILLFINN_FORK_URL=`cd payg-deploy > /dev/null && summon -f ~/Projects/Angaza/payg-deploy/secrets.yml -e heroku_admin heroku config --app angaza-production | grep HEYBILLFINN | awk '"'"'{print $2}'"'"'`'
-alias ec2instances='export ZA_EC2_INSTANCES=`ec2-host`'
-alias ensure_bill='export ZA_BILL_INSTANCE=`cd payg-deploy > /dev/null && fab instance_list_all:production,deploy | grep billfinn.*i- |  tr -s " " | cut -d " " -f 4` && echo $ZA_BILL_INSTANCE'
-alias ensure_batch_instance='export ZA_BATCH_INSTANCE=`cd payg-deploy > /dev/null && ec2-host $(cd payg-deploy > /dev/null && fab group_list_all:production,biz_batch | grep production__biz_batch | tail -n 1 | cut -d " " -f 1)`'
-alias ensure_biz_internal_instance='export ZA_BIZ_INTERNAL_INSTANCE=`cd payg-deploy > /dev/null && ec2-host $(cd payg-deploy > /dev/null && fab group_list_all:production,biz_internal_api | grep production__biz_internal | tail -n 1 | cut -d " " -f 1)`'
-# alias ensure_internal_biz_instance='export ZA_BIZ_INSTANCE=`ec2-host | grep production__biz- | sed "s/\(.*\)\s\+\(.*\)/\2/g"`'
-#alias sshprod='ec2-ssh `fab group_list_all | grep production__biz | cut -d '"'"' '"'"' -f 1`'
-alias sshprod='ec2-ssh `fab group_list_all:production | grep "^production__biz" | awk "{print $1}"`'
-alias vssh='vagrant ssh'
-alias celerydemo='celery purge -f && AWS_ACCESS_KEY_ID=`cat ~/Projects/Angaza/variables.deploy/AWS_ACCESS_KEY_ID` AWS_SECRET_ACCESS_KEY=`cat ~/Projects/Angaza/variables.deploy/AWS_SECRET_ACCESS_KEY` DATABASE_URI=postgres:///za_sandbox celery --app=za worker --loglevel=INFO --concurrency=1 -Q celery,batch 2>&1 | tee ~/celery.log'
-alias celeryprodbeat='ZA_CELERY_BROKER_URL=amqp://guest@localhost:5672 DATABASE_URI=postgres:///za_prod_snapshot celery --app=za beat --loglevel=INFO'
-# More expensive, but includes all variables
 alias countries='python -c "from babel import Locale; l = Locale('"'"'en'"'"', '"'"'US'"'"'); print((u'"'"'\n'"'"'.join([u'"'"'{}:{}'"'"'.format(k, v) for (k, v) in l.territories.iteritems()])).encode('"'"'utf-8'"'"'))" | sort | less'
 alias utcdate='date -u +%Y%m%dT%H%M%SZ'
 alias utcclip='date -u +%Y%m%d | tr -d "\n" | xsel --clipboard'
 alias isodate='date -u +%Y-%m-%dT%H:%M:%SZ'
 alias justdate='date +%Y-%m-%d'
 alias filenamedate='date +%Y-%m-%d_%H%M%SZ'
-alias fabwheelupload='fab wheelhouse_upload:`ls -m ~/Projects/Angaza/payg-backend/*.whl | tr -d " " | tr -d "\n"`'
-alias ec2host='envdir ~/Projects/Angaza/variables.aws ec2-host'
-alias listgroups='cd ~/Projects/Angaza/payg-deploy && fab group_list_all:production'
-alias demoserve='envdir ../variables.aws/ envdir ../variables.demo/ za-serve-gunicorn za.blueprints.admin:/raw za.blueprints.biz_api_internal:/api za.blueprints.biz_api_external:/data --workers 2'
-alias followerserve='ensure_follower && DATABASE_URI=$ZA_FOLLOWER_DATABASE_URL za-serve-gunicorn za.blueprints.biz_api_internal:/api --workers 2 --timeout 120'
 alias grsdkclean='./gradlew terminalsdk:internal:models:clean terminalsdk:external:clean terminalsdk:internal:common:clean terminalsdk:core:clean terminalsdk:cots:clean terminalsdk:handoffclient:clean terminalsdk:default:clean terminalapp:application:clean'
 # alias grsdkpublish='./gradlew terminalsdk:internal:models:publishToMavenLocal -PVERSION_NAME=SNAPSHOT && ./gradlew terminalsdk:external:publishToMavenLocal -PVERSION_NAME=SNAPSHOT && ./gradlew terminalsdk:internal:common:publishToMavenLocal -PVERSION_NAME=SNAPSHOT && ./gradlew terminalsdk:core:publishToMavenLocal -PVERSION_NAME=SNAPSHOT && ./gradlew terminalsdk:cots:publishToMavenLocal -PVERSION_NAME=SNAPSHOT && ./gradlew terminalsdk:handoffclient:publishToMavenLocal -PVERSION_NAME=SNAPSHOT && ./gradlew terminalsdk:default:publishToMavenLocal -PVERSION_NAME=SNAPSHOT'
 alias grappbuild='./gradlew :terminalapp:application:assembleDebug'
@@ -3844,28 +3799,8 @@ watchdb()
 {
   watch $'psql -c "select pid,client_addr,client_port as port,substr(query_start::varchar, 1, 18),substr(query, 1, 50),substr(state, 1, 7),substr((now()-query_start)::varchar, 1, 8) as duration from pg_stat_activity where state != \'idle\' order by query_start;" '"$1"' '
 }
-watchprod()
-{
-  ensure_production
-  watch $'psql -c "select pid,client_addr,client_port as port,substr(query_start::varchar, 1, 18),substr(query, 1, 50),substr(state, 1, 7),substr((now()-query_start)::varchar, 1, 8) as duration from pg_stat_activity where state != \'idle\' order by query_start;" $ZA_PROD_DATABASE_URI '
-}
-watchprodnarrow()
-{
-  ensure_production
-  watch $'psql -c "select pid,client_addr,substr(query, 1, 50),substr((now()-query_start)::varchar, 1, 8) as duration from pg_stat_activity where state != \'idle\' order by query_start;" $ZA_PROD_DATABASE_URI '
-}
 stty -ixon
 export VIRTUAL_ENV_DISABLE_PROMPT=1
-
-celeryprod()
-{
-  if [ "$#" -ne 1 ]; then
-    echo "Illegal number of parameters"
-  else
-    echo "rabbitmqadmin purge queue name=$1; celery purge -f && ZA_CELERY_BROKER_URL=amqp://guest@localhost:5672 DATABASE_URI=postgres:///za_prod_snapshot celery --app=za worker --hostname=$1 --loglevel=INFO --concurrency=1 --queues=$1 -Ofair 2>&1"
-    rabbitmqadmin purge queue name=$1; celery purge -f && ZA_CELERY_BROKER_URL=amqp://guest@localhost:5672 DATABASE_URI=postgres:///za_prod_snapshot celery --app=za worker --hostname=$1 --loglevel=INFO --concurrency=1 --queues=$1
-  fi
-}
 
 # set PATH so it includes user's private bin if it exists
 if [ -d "$HOME/bin" ] ; then

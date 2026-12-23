@@ -8,6 +8,7 @@ import socket
 import sys
 import textwrap
 import urllib.parse
+from pathlib import Path
 
 JIRA_HOST = "jira.corp.stripe.com"
 UNIX_PROXY = os.path.expanduser("~/.stripeproxy")
@@ -85,7 +86,13 @@ def fetch_comments(ticket_key, limit=3):
 
 
 def main():
-    username = sys.argv[1] if len(sys.argv) > 1 else "example-user-3"
+    path = Path.home() / ".config/dot-files/jira-assignee.txt"
+    if len(sys.argv) > 1:
+        username = sys.argv[1]
+    else:
+        username = path.read_text().strip() if path.exists() else ""
+    if not username or len(sys.argv) > 2:
+        sys.exit(f"Usage: jira-assigned-comments <username> or set a default in {path}")
     print(f"Fetching open tickets assigned to {username}...")
     tickets = fetch_tickets(username)
     print(f"Found {len(tickets)} ticket(s).\n")
