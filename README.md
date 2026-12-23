@@ -1,109 +1,106 @@
 # dot-files
 
-These are my dot-files.
+My macOS setup for Bash, tmux, and Neovim, plus the command-line tools I use
+for development. The editor and shell work independently of the Stripe tools.
 
-## Orbit workspaces
+## Agent Manager
 
-Run `bin/orbit-assign-workspaces` to organize your top-level, unassigned Orbit agents. It uses the Jira ticket linked in Orbit Run or looks for a ticket in the agent's first prompt. Agents without a clear match are skipped.
+[Agent Manager](bin/agent_manager/README.md) is my inbox for local Codex chats
+and tracked Orbit sessions. Press **Enter** to open a session, **v** to view
+a linked PR, and **\*** to pin a session. A session can have several PRs.
 
-Review the proposed assignments before confirming. The tool reuses an open workspace with the exact Jira key as its title, or creates one if needed. Use `--dry-run` to preview without a confirmation prompt. The tool uses your authenticated `pay` CLI.
+On a Stripe Mac with GitHub Enterprise and internal authentication configured,
+run `bin/agent-manager doctor` to check the required binaries. Then run
+`bin/agent-manager` to open the inbox. The first launch installs a background
+scanner. The [guide](bin/agent_manager/README.md) covers prerequisites,
+shortcuts, local state, worktree cleanup, and how to stop the scanner.
 
-# Helpful Ubuntu Tools
+## Set up a Mac
 
-- Remap capslock to ctrl using `gnome-tweak-tool`
-```
-sudo apt-get install unity-tweak-tool gnome-tweak-tool
-```
-- Manage multiple clipboards using [CopyQ](https://github.com/hluk/CopyQ)
-  - Global shortcut:
-    - <c-s-1> Show main window
-    - <c-s-@> Copy second item
-- Take better screenshots using `shutter`
-```
-sudo add-apt-repository ppa:shutter/ppa
-sudo apt-get update && sudo apt-get install shutter
-```
-- Make `shutter` override built-in printscreen hotkeys using Compiz
-```
-sudo apt-get install compizconfig-settings-manager
-```
-- Make iPython use vim key bindings
-```
-ipython profile create
-vim ~/.ipython/profile_default/ipython_config.py
-c.TerminalInteractiveShell.editing_mode = 'vi'
+Review the [shell configuration](.bashrc) before sourcing it. It includes
+personal aliases, changes the prompt and keybindings, and logs commands.
 
-# cf. http://stackoverflow.com/a/38329940
-```
-- Ubuntu color picker
-
-```
-sudo apt-get install gpick
+```sh
+brew install bash coreutils fzf git gh gnu-sed neovim ripgrep tmux
+git clone https://github.com/HeyBillFinn/dot-files.git ~/dot-files
+cd ~/dot-files
+./init.sh
 ```
 
-- `fzf` -- fuzzy `ctrl-R` (and more) in terminal:
+The [installer](init.sh) links `nvim/` to `~/.config/nvim`, `.inputrc` to
+`~/.inputrc`, and `.tmux_min.conf` to `~/.tmux.conf`. It leaves matching links
+alone and stops if another file or link occupies a destination. Move conflicting
+files somewhere safe before running it again.
 
-https://github.com/junegunn/fzf
+To use Bash, add this line to your own `~/.bashrc`, adjusting the path if needed.
 
-- Custom shortcuts
-
-```
-<c-s->> /home/bill/dot-files/bin/add_quote.sh
-<c-s-print> shutter -s
-```
-
-- Github vim plugin yank fully qualified URL
-
-```
-diff --git a/plugin/github.vim b/plugin/github.vim
-index 12e1d83..6510b7b 100644
---- a/plugin/github.vim
-+++ b/plugin/github.vim
-@@ -76,6 +76,12 @@ noremap <silent> <SID>Yank :call <SID>Yank()<CR>
- 
- " --- helpers --- "
- 
-+" commit
-+function! s:Commit() "+error checks
-+  let dir = expand("%:p:h")
-+  return substitute(s:CdExec(dir,'git rev-parse @{0}'), "\n",'','g')
-+endfunction
-+
- " repository root path of current file
- function! s:RepositoryRoot() "+error checks
-   if !exists('b:repos_root')
-@@ -153,7 +159,7 @@ endfunction
- " the github repository url
- function! s:ReposUrl()
-   if !exists('b:repos_url')
--    let b:repos_url = s:ProjectUrl().'/blob/'.s:CurrentBranch()
-+    let b:repos_url = s:ProjectUrl().'/blob/'.s:Commit()
-   endif
-   return b:repos_url
- endfunction
+```bash
+[[ -f ~/dot-files/.bashrc ]] && source ~/dot-files/.bashrc
 ```
 
-Or:
+If you use a Bash login shell, make sure `~/.bash_profile` sources `~/.bashrc`.
+Open a new terminal. The shell adds [bin/](bin/) to your PATH and sets Neovim
+as the editor. Open `nvim` to install plugins. The tmux prefix is the backtick
+key. Use prefix then **d** to detach, or prefix then **h/j/k/l** to switch panes.
 
-```
-diff --git a/plugin/github.vim b/plugin/github.vim
-index 12e1d83..1072f16 100644
---- a/plugin/github.vim
-+++ b/plugin/github.vim
-@@ -28,7 +28,8 @@ function! s:Yank()
-   if empty(s:RepositoryRoot()) || empty(s:Remote())
-     call s:error("File not in repository or no remote found!")
-   else
--    let url = s:ReposUrl().'/'.s:RelPath() . s:Hash(a:firstline,a:lastline)
-+    let commit_lines = split(s:CdExec(expand("%:p:h"),'git rev-parse @{0}'),"\n")
-+    let url = s:ProjectUrl().'/blob/'.commit_lines[0].'/'.s:RelPath() . s:Hash(a:firstline,a:lastline)
-     call s:YankUrl(url)
-     echo "GitHub URL: " . url
-   end
-```
+## What's here
 
-- Remove "a" and "b" prefixes from git diff:
+| Location | Purpose |
+| --- | --- |
+| [.bashrc](.bashrc), [bash/](bash/) | Bash shortcuts, Git and PR prompt, persistent command search |
+| [.inputrc](.inputrc), [.tmux_min.conf](.tmux_min.conf) | Readline vi mode and tmux settings |
+| [nvim/](nvim/README.md) | Neovim plugins and keybindings |
+| [.vimrc](.vimrc), [.vimrc_min](.vimrc_min), [.zshrc_min](.zshrc_min) | Alternative configurations installed manually |
+| [bin/](bin/) | Standalone commands, Agent Manager, and their tests |
 
-```
-git config --global diff.noprefix true
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `await-result <command> …` | Run a command and announce success or failure on macOS. |
+| `git_prune_merged_branches.py` | **Deletes local and remote branches without confirmation**, including inactive branches. [Read the selection rules](bin/git_prune_merged_branches.py) before use. |
+| `gh-attach` | Attach images to GitHub issues and PRs. Vendored from [atani/gh-attach](https://github.com/atani/gh-attach) under its [MIT license](bin/gh-attach.LICENSE). |
+| `android-emulator.sh` | Set up and start an Android emulator using the Android SDK and scrcpy. |
+
+The following tools depend on Stripe services. Use Python 3.10 or newer and
+the appropriate local credentials for each service.
+
+| Command | What it does |
+| --- | --- |
+| `agent-manager` | Manage local Codex and remote Orbit sessions. |
+| `orbit-assign-workspaces --dry-run` | Preview Jira-based workspace assignments with the authenticated `pay` CLI. Omit `--dry-run` to review and confirm. |
+| `gh-triage` | List open PRs for a configured set of GitHub Enterprise authors. |
+| `jira-triage`, `jira-assigned-comments <username>` | Triage issues and read recent comments with the local Jira setup. |
+| `copy-slack-message`, `slack-to-jira` | Read a Slack thread through the local proxy and format it for Markdown or Jira. |
+| `pay_ci_passed.py`, `pr_merged_passed.py` | Check build and PR status. |
+
+## Local data
+
+Keep team lists in `~/.config/dot-files/`. Create the directory with
+`mkdir -p -m 700 ~/.config/dot-files` and keep its files private.
+
+| File | Format and use |
+| --- | --- |
+| `gh-triage-authors.txt` | One GitHub username per line, in filter order. Required by `gh-triage`. |
+| `jira-assignee.txt` | Optional default username for `jira-assigned-comments`. An explicit argument takes precedence. |
+| `stripe-android-usernames.txt` | Optional Markdown completion dictionary. Generate it with `bin/list_all_terminal_usernames.py` and save its output here. |
+
+[Bash history](bash/history.bash) records the time, hostname, working directory,
+and command in `~/.local/state/dot-files/.persistent_history`. The file is
+owner-only. On first use, an existing checkout log on the same filesystem
+moves there and an ignored symlink keeps older terminals working. If both
+locations contain independent logs, both files are preserved.
+
+Use **Ctrl+P** to search with fzf, `phgrep <pattern>` to find line numbers,
+`phe <number>` to print a command, and `ph <number>` to run it. Commands can
+contain sensitive arguments. Treat this file and its backups as private.
+Bash also maintains its own history.
+
+## Local checks
+
+```sh
+python3 -m unittest discover -s tests
+(cd bin && python3 -m unittest discover -s . && python3 -m unittest discover -s agent_manager/tests)
+shellcheck init.sh bash/history.bash bin/android-emulator.sh
+shellcheck -x -S error .bashrc
 ```

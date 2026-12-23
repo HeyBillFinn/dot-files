@@ -1,6 +1,9 @@
 # Local configuration, credentials, and shell history
 *.persistent_history
 .stripe-android-usernames.txt
+stripe-android-usernames.txt
+gh-triage-authors.txt
+jira-assignee.txt
 .env
 .env.*
 !.env.example
