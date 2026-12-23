@@ -147,7 +147,8 @@ class Standalone:
                         with self.store.lock("pane-" + key):
                             self.store.require_open(key)
                             self.tmux.start(key, Path(row["cwd"]),
-                                            ["exec " + shlex.join(command)] if prompt else command)
+                                            ["exec " + shlex.join(command)] if prompt else command,
+                                            pr=self.store.legacy_primary(key))
                             if prompt:
                                 self.store.take("prompt:" + key)
         self.tmux.attach(key)

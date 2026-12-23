@@ -12,7 +12,7 @@ from pathlib import Path
 from .codex import Codex
 from .engine import CADENCE, Engine
 from .inbox import Inbox
-from .inbox_store import Tasks
+from .inbox_store import MINT_EDIT_HINT, Tasks, is_mint_pr, linked_prs
 from .providers import CodeReview, Error, GitHub, binary, pr_key
 from .standalone import Standalone, title_for
 from .store import ROOT, Store
@@ -21,7 +21,7 @@ from .tui import details, poll, task_details, ui
 from .workspace import HeadChanged, Workspace
 
 LABEL = "com.stripe.personal.agent-manager"
-SCANNER_VERSION = "inbox-19"
+SCANNER_VERSION = "inbox-22"
 DOMAIN = f"gui/{os.getuid()}"
 SCRIPT = Path(__file__).resolve().parent.parent / "agent-manager"
 
@@ -244,8 +244,9 @@ def dispatch(args):
         closed = store.closed_sessions()
         for queue in CADENCE:
             rows = [row for row in store.rows(queue) if row["key"] not in closed]
-            linked = {row["pr_key"] for row in tasks.rows() if row.get("phase") == "live"
-                      and not row.get("archived_at") and tmux.name(row.get("pane_key") or row["key"]) in sessions}
+            linked = {key for row in tasks.rows() if row.get("phase") == "live"
+                      and not row.get("archived_at") and tmux.name(row.get("pane_key") or row["key"]) in sessions
+                      for key in linked_prs(row)}
             warm = sum(tmux.name(row["key"]) in sessions or row["key"] in linked for row in rows)
             errors = sum(bool(row["chat_error"]) for row in rows)
             print(f"{queue}: {warm}/{len(rows)} warm, {errors} errors · {poll(store, queue)}")
@@ -321,17 +322,19 @@ def dispatch(args):
                 open_inbox(key)
         else:
             if args.repo and args.repo.expanduser().resolve() == Path.home() / "stripe" / "mint":
-                raise Error("Use m in the inbox for a Mint Minion, or Enter on an authored Mint PR")
+                raise Error("Use m in the inbox for a Mint Minion, or open an existing Orbit session")
             key = standalone.create(name=args.name, repo=args.repo, prompt=prompt, scratch=args.scratch)
             print(key, flush=True)
             if not args.no_open:
                 standalone.attach(key)
     elif cmd == "edit":
         key = pr_key(args.pr)
+        if is_mint_pr(key):
+            raise Error(MINT_EDIT_HINT)
         row = store.one(key)
         if not row or not row["mine"]:
             raise Error("Only open authored PRs in the inbox can have editing sessions")
-        existing = next((task for task in tasks.rows() if task["pr_key"] == key
+        existing = next((task for task in tasks.rows() if key in linked_prs(task)
                          and task["kind"] in ("android", "edit") and not task.get("archived_at")), None)
         print(existing["key"] if existing else tasks.create("edit", pr=key, title=row["title"]))
     else:

@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .codex import native_thread, quick_pr_mentions
+from .inbox_store import is_mint_pr, linked_prs, primary_pr
 from .providers import Error, GitHub, pr_url
 from .store import Busy, CLOSE_GRACE, REVIEW_ARCHIVE, SESSION_ID, slug
 from .workspace import HeadChanged, Workspace, managed_directory, remove_directory, remove_worktree
@@ -81,7 +82,8 @@ class Engine:
     def inactive_chats(self):
         # Discovery lists open PRs. A PR can merge and disappear between scans,
         # leaving an old open snapshot on a chat that outlives the queue entry.
-        linked = {row["pr_key"] for row in self.tasks.rows() if not row.get("archived_at")} if self.tasks else set()
+        linked = {key for row in self.tasks.rows() if not row.get("archived_at")
+                  for key in linked_prs(row)} if self.tasks else set()
         now = time.monotonic()
         for row in self.store.rows(include_inactive=True):
             key, pr = row["key"], row["pr"] or {}
@@ -102,7 +104,8 @@ class Engine:
             return
         candidates = []
         for row in self.tasks.rows():
-            if (row["kind"] != "quick" or row["pr_key"] or row.get("archived_at") or row.get("collected_at")
+            if (row["kind"] != "quick" or key in row.get("unlinked_prs", [])
+                    or row.get("archived_at") or row.get("collected_at")
                     or created_at < int(row["created_at"])):
                 continue
             thread = row.get("thread")
@@ -117,7 +120,7 @@ class Engine:
             with self.store.lock("inbox-archive-" + row["key"], wait=True):
                 if self.tasks.link_pr(row["key"], key):
                     try:
-                        self.tmux.set_pr(row.get("pane_key") or row["key"], key)
+                        self.tmux.set_pr(row.get("pane_key") or row["key"], primary_pr(self.tasks.get(row["key"])))
                     except Error as exc:
                         logging.warning("Could not set the tmux PR shortcut for %s: %s", key, exc)
                     return
@@ -178,8 +181,9 @@ class Engine:
                 if own_pr and previous["pr"] is None and not (previous["seeded"] or previous["thread"] or closure):
                     # The creation result can finish writing while the PR context is fetched.
                     self.link_quick_pr(key, pr)
-                    # Queue before publishing the first snapshot. This reuses a linked Android or Quick chat.
-                    self.tasks.create("edit", pr=key, title=pr["title"], automatic=True)
+                    if not is_mint_pr(key):
+                        # Queue before publishing the first snapshot. Reuse a linked Android or Quick chat.
+                        self.tasks.create("edit", pr=key, title=pr["title"], automatic=True)
                 self.store.update(key, title=pr["title"],
                                   pr={k: v for k, v in value["pr"].items() if k != "body"}, scan_error=None)
         except Exception as exc:
@@ -236,7 +240,7 @@ class Engine:
                                     add_dir=add_dir, reviewer=self.store.approvals_reviewer(key))
         with self.store.lock("pane-" + slug(key), wait=True):
             if not self.store.closure(key):
-                self.tmux.start(key, cwd, command, pr=key)
+                self.tmux.start(key, cwd, command, pr=self.store.legacy_primary(key))
 
     def prepare(self, key):
         try:

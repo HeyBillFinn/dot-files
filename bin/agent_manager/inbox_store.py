@@ -4,12 +4,51 @@ import time
 import uuid
 from pathlib import Path
 
-from .local_checkout import ANDROID, checkout_publishes_branch
+from .local_checkout import ANDROID, MINT, checkout_publishes_branch
 from .providers import Error, split
 from .standalone import prompt_title
+from .store import SESSION_LINKS
 
 
 QUICK_TITLE = "Quick session"
+PR_ATTACHMENT_REPOS = {"quick": None, "android": ANDROID, "minion": MINT}
+MINT_EDIT_HINT = "Use a linked Orbit session for Mint. Press p on a Minion to link it, or m to start one."
+
+
+def is_mint_pr(key):
+    return bool(key and key.startswith(MINT + "#"))
+
+
+def retired_mint_edit(row):
+    # Keep the original task and thread available by ID, without scheduling or listing it.
+    return row["kind"] == "edit" and row.get("automatic") and is_mint_pr(row["pr_key"])
+
+
+def linked_prs(row):
+    """Return the primary first. Older sessions have only their original PR."""
+    source = row.get("pr_key")
+    keys = row.get("pr_links", [source] if source else [])
+    hidden = row.get("unlinked_prs", [])
+    return list(dict.fromkeys([*keys, *(key for key in row.get("orbit_prs", []) if key not in hidden)]))
+
+
+def primary_pr(row):
+    keys = linked_prs(row)
+    return keys[0] if keys else None
+
+
+def check_pr_attachment(kind, target):
+    if kind in ("edit", "review", "legacy"):
+        return
+    if kind not in PR_ATTACHMENT_REPOS:
+        raise Error("Select a Quick, Android, or Mint Minion session to attach a PR.")
+    if (repo := PR_ATTACHMENT_REPOS[kind]) and split(target)[0] != repo:
+        raise Error(f"Choose a PR in {repo} for this session.")
+
+
+def exclusive_quick_link(row):
+    """An automatically linked Quick chat stands in for the PR's own session."""
+    return row["kind"] == "quick" and bool(row["pr_key"]) and not row.get("pr_manually_linked")
 
 
 class Tasks:
@@ -30,7 +69,8 @@ class Tasks:
 
     def rows(self):
         with self.store.connect() as db:
-            return [self.decode(row) for row in db.execute("SELECT * FROM inbox_tasks")]
+            rows = map(self.decode, db.execute("SELECT * FROM inbox_tasks"))
+            return [row for row in rows if not retired_mint_edit(row)]
 
     def get(self, key):
         with self.store.connect() as db:
@@ -42,6 +82,8 @@ class Tasks:
         title = prompt_title(prompt) if prompt is not None else title
         if not title or (kind in ("review", "edit")) != bool(pr):
             raise Error("A PR is required for this kind of session")
+        if kind == "edit" and is_mint_pr(pr):
+            raise Error(MINT_EDIT_HINT)
         key = slot["pane_key"] if slot else "session-" + uuid.uuid4().hex
         row = dict(slot or {}, title=title, created_at=time.time(), status="Queued", phase="queued", prompt=prompt)
         if kind == "minion":
@@ -52,13 +94,13 @@ class Tasks:
             db.execute("BEGIN IMMEDIATE")
             if pr:
                 compatible = ("edit", "android") if kind == "edit" else (kind,)
-                for existing in db.execute("SELECT * FROM inbox_tasks WHERE pr=?", (pr,)):
-                    if existing["kind"] == "quick":
-                        if kind == "edit" and not automatic and self.decode(existing).get("archived_at"):
+                for existing in self.for_pr(db, pr):
+                    if exclusive_quick_link(existing):
+                        if kind == "edit" and not automatic and existing.get("archived_at"):
                             raise Error("Restore the linked Quick session from Archived")
                         return existing["key"]
                     if (existing["kind"] in compatible
-                            and (kind == "review" or automatic or not self.decode(existing).get("archived_at"))):
+                            and (kind == "review" or automatic or not existing.get("archived_at"))):
                         return existing["key"]
             db.execute("INSERT INTO inbox_tasks VALUES (?, ?, ?, ?)", (key, pr, kind, json.dumps(row)))
         return key
@@ -91,19 +133,30 @@ class Tasks:
             if fields is None:
                 return row
             row.update(fields)
-            data = {k: v for k, v in row.items() if k not in ("key", "pr_key", "kind")}
-            db.execute("UPDATE inbox_tasks SET pr=?, data=? WHERE key=?",
-                       (row["pr_key"], json.dumps(data, ensure_ascii=False), key))
+            self.write(db, row)
             return row
+
+    @staticmethod
+    def write(db, row):
+        data = {k: v for k, v in row.items() if k not in ("key", "pr_key", "kind")}
+        db.execute("UPDATE inbox_tasks SET pr=?, data=? WHERE key=?",
+                   (row["pr_key"], json.dumps(data, ensure_ascii=False), row["key"]))
 
     def patch(self, key, **fields):
         return self.change(key, lambda _: fields)
 
-    @staticmethod
-    def _has_pr_session(db, pr):
-        return db.execute("""SELECT 1 FROM inbox_tasks WHERE pr=?
-            UNION ALL SELECT 1 FROM prs WHERE key=? AND (seeded OR thread IS NOT NULL)
-            LIMIT 1""", (pr, pr)).fetchone() is not None
+    @classmethod
+    def for_pr(cls, db, pr):
+        for record in db.execute("SELECT * FROM inbox_tasks WHERE pr=? OR instr(data, ?) > 0", (pr, pr)):
+            row = cls.decode(record)
+            if not retired_mint_edit(row) and pr in linked_prs(row):
+                yield row
+
+    @classmethod
+    def _has_pr_session(cls, db, pr):
+        if db.execute("SELECT 1 FROM prs WHERE key=? AND (seeded OR thread IS NOT NULL)", (pr,)).fetchone():
+            return True
+        return any(cls.for_pr(db, pr))
 
     def has_pr_session(self, pr):
         with self.store.connect() as db:
@@ -114,14 +167,24 @@ class Tasks:
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = self.decode(db.execute("SELECT * FROM inbox_tasks WHERE key=?", (key,)).fetchone())
-            if not row or row["pr_key"] or row.get("archived_at") or row.get("collected_at"):
+            if (not row or pr in row.get("unlinked_prs", [])
+                    or row.get("archived_at") or row.get("collected_at")):
+                return False
+            links = linked_prs(row)
+            if links and (row["kind"] != "quick" or pr in links):
                 return False
             if row["kind"] == "quick":
                 if self._has_pr_session(db, pr):
                     return False
-            elif db.execute("SELECT 1 FROM inbox_tasks WHERE pr=? AND kind='quick'", (pr,)).fetchone():
+            elif any(exclusive_quick_link(self.decode(item)) for item in db.execute(
+                    "SELECT * FROM inbox_tasks WHERE pr=? AND kind='quick'", (pr,))):
                 return False
-            db.execute("UPDATE inbox_tasks SET pr=? WHERE key=?", (pr, key))
+            if links:
+                row["pr_links"] = [*links, pr]
+            else:
+                row["pr_key"] = pr
+                row.pop("pr_links", None)
+            self.write(db, row)
             return True
 
     def link_android_pr(self, key, pr):
@@ -129,12 +192,83 @@ class Tasks:
         if split(key)[0] != ANDROID or pr["state"] != "open" or not repo or not branch:
             return
         active = [row for row in self.rows() if not row.get("archived_at") and not row.get("collected_at")]
-        if any(row["pr_key"] == key and row["kind"] in ("android", "edit", "quick") for row in active):
+        if any(key in linked_prs(row) and (row["kind"] in ("android", "edit") or exclusive_quick_link(row))
+               for row in active):
             return
         matches = [row for row in active if row["kind"] == "android" and not row["pr_key"] and row.get("cwd")
                    and checkout_publishes_branch(Path(row["cwd"]), repo, branch)]
         if len(matches) == 1:
             self.link_pr(matches[0]["key"], key)
+
+    def change_links(self, key, expected, action, target, *, pr=None, user=None, legacy=False):
+        """Commit a link change and its PR metadata together, without changing checkouts."""
+        from .android_worktrees import REFRESH
+
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if legacy:
+                saved = db.execute("SELECT value FROM settings WHERE key=?", (SESSION_LINKS + key,)).fetchone()
+                links = json.loads(saved[0]) if saved else ([key] if "#" in key else [])
+                row = dict(key=key, kind="legacy", pr_links=links)
+            else:
+                row = self.decode(db.execute("SELECT * FROM inbox_tasks WHERE key=?", (key,)).fetchone())
+            if not row or linked_prs(row) != expected:
+                raise Error("The session's PR links changed. Select the session and try again.")
+            if row.get("repo") and db.execute("SELECT 1 FROM worktree_removals WHERE path=? AND state != 'blocked'",
+                                               (str(Path(row["cwd"]).resolve()),)).fetchone():
+                raise Error("Clear the worktree removal request before setting its PR link.")
+            links = list(expected)
+            hidden = set(row.get("unlinked_prs", []))
+            if action == "add":
+                if target in links:
+                    raise Error("This PR is already linked.")
+                check_pr_attachment(row["kind"], target)
+                hidden.discard(target)
+                links.append(target)
+                if row.get("archived_at") or (expected and all(
+                        self.merged(db, item) for item in expected)):
+                    links = [target, *expected]
+                    if row.get("archived_at") and not legacy:
+                        row.update(self.restore_fields(row))
+                self.cache_pr(db, target, pr, user)
+                row["pr_manually_linked"] = True
+            elif action == "remove":
+                links.remove(target)
+                hidden.add(target)
+            elif action == "primary":
+                index = links.index(target)
+                links = links[index:] + links[:index]
+            else:
+                raise ValueError(action)
+            if legacy:
+                db.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (SESSION_LINKS + key, json.dumps(links)))
+            else:
+                # Review/edit workers still need the original PR to prepare their workspace.
+                if row["kind"] not in ("review", "edit"):
+                    row["pr_key"] = links[0] if links else None
+                row.update(pr_links=links, unlinked_prs=sorted(hidden))
+                self.write(db, row)
+                if row.get("repo") and row["kind"] == "android":
+                    db.execute("INSERT OR REPLACE INTO settings VALUES (?, 'true')", (REFRESH,))
+            return links
+
+    @staticmethod
+    def merged(db, key):
+        cached = db.execute("SELECT pr FROM prs WHERE key=?", (key,)).fetchone()
+        return bool(cached and cached[0] and json.loads(cached[0]).get("state") == "merged")
+
+    @staticmethod
+    def cache_pr(db, target, pr, user):
+        meta = {k: v for k, v in pr.items() if k != "body"}
+        cached = db.execute("SELECT pr FROM prs WHERE key=?", (target,)).fetchone()
+        if cached and cached[0]:
+            cached = json.loads(cached[0])
+            if cached.get("head") == pr["head"] and "checks" in cached:
+                meta["checks"] = cached["checks"]
+        mine = pr["author"].casefold() == user.casefold()
+        db.execute("""INSERT INTO prs(key, title, pr, mine) VALUES (?, ?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET title=excluded.title, pr=excluded.pr,
+                mine=MAX(prs.mine, excluded.mine)""", (target, pr["title"], json.dumps(meta), mine))
 
     def request_open(self, key):
         def update(row):
@@ -165,7 +299,9 @@ class Tasks:
 
         def update(row):
             state = row.get("assignment_archive")
-            if row["pr_key"] in assigned:
+            if not linked_prs(row):
+                return None
+            if any(key in assigned for key in linked_prs(row)):
                 if state == "archived":
                     return {**self.restore_fields(row), "assignment_archive": None,
                             "phase": "queued", "status": "Queued"}

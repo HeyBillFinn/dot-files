@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from .cleanup import disk_usage
+from .inbox_store import linked_prs
 from .local_checkout import ANDROID
 from .providers import Error, GitHub, SHA, canonical, fingerprint, run, split
 from .store import Busy, CLOSE_GRACE
@@ -155,9 +156,12 @@ class AndroidWorktrees:
                 for i, record in enumerate(worktree_records(root))
                 if record[0].startswith("worktree ") and "bare" not in record]
 
+    def linked_tasks(self):
+        return {Path(row["cwd"]).resolve(): row for row in self.inbox.tasks.rows()
+                if row.get("cwd") and (row["pr_key"] or "").startswith(ANDROID + "#")}
+
     def discover(self):
-        direct = {Path(row["cwd"]).resolve(): row["pr_key"] for row in self.inbox.tasks.rows()
-                  if row.get("cwd") and (row["pr_key"] or "").startswith(ANDROID + "#")}
+        direct = self.linked_tasks()
         workspace = self.inbox.engine.workspace
         found, selectors = [], set()
         for root, mirror in self.repositories():
@@ -174,8 +178,12 @@ class AndroidWorktrees:
                     found.append((tree, None))
                     continue
                 numbers = {int(n) for n in (*PATH_PR.findall(str(tree.path)), *BRANCH_PR.findall(tree.branch))}
-                if key := direct.get(tree.path.resolve()):
-                    numbers.add(split(key)[1])
+                if task := direct.get(tree.path.resolve()):
+                    number = split(task["pr_key"])[1]
+                    if task.get("pr_manually_linked") or task.get("pr_relinked_at"):
+                        numbers = {number}  # Manual links override old directory or branch names.
+                    else:
+                        numbers.add(number)
                 if mirror and re.fullmatch(r"agent-manager/[1-9][0-9]*", tree.branch):
                     number = int(tree.branch.split("/")[1])
                     if tree.path == workspace.checkout(canonical(ANDROID, number)):
@@ -283,6 +291,15 @@ class AndroidWorktrees:
             raise Error("Only linked worktrees for PRs merged at least 24 hours ago can be removed")
         lock = ("mirror-" if tree.mirror else "checkout-") + Path(tree.root).name
         with self.store.lock(lock) as lock_fd:
+            if not force and (task := self.linked_tasks().get(tree.path.resolve())):
+                if task["pr_key"] != tree.key:
+                    raise Error("The worktree's PR changed. Rescan before removing it.")
+                for key in linked_prs(task):
+                    if key == tree.key:
+                        continue
+                    when = merged_time((self.store.one(key) or {}).get("pr"))
+                    if when is None or time.time() < when + CLOSE_GRACE:
+                        raise Error(f"Linked PR {key} has not been confirmed merged for 24 hours.")
             try:
                 if not self.checked(tree, identity=identity):
                     return

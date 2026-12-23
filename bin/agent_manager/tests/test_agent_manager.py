@@ -138,7 +138,7 @@ class InboxFilterTest(unittest.TestCase):
         authored = Entry("stripe-internal/mint#3000777", "Fix a receipt", {"pr": {"author": "billfinn"}})
         data = {"key": "session-demo", "cwd": "/tmp/example", "repo": "/stripe/android",
                 "title": "Plan the release", "created_at": 120}
-        standalone = Entry(data["key"], data["title"], chats=[Chat(data, "Ready", 120, legacy=True)])
+        standalone = Entry(data["key"], data["title"], chat=Chat(data, "Ready", 120, legacy=True))
         rows = [review, authored, standalone]
         for query, expected in (("27909", [review]), ("#27909", [review]), ("@REVIEWER", [review]),
                                 ("android reviewer", [review]), ("AnDrOiD", [review, standalone]),
@@ -232,6 +232,14 @@ class TmuxShortcutTest(unittest.TestCase):
         binds = [args for args, _ in call.call_args_list if args[0] == "bind-key"]
         self.assertEqual([args[3] for args in binds], ["g"])
         self.assertIn("pr --pane", binds[0][-1])
+
+    def test_removing_last_pr_clears_the_session_environment(self):
+        tmux = Tmux("/tmp/agent-manager-test", executable="tmux")
+        key = "session-" + "7" * 32
+        with (patch.object(tmux, "has", return_value=True),
+              patch.object(tmux, "call", return_value=CompletedProcess([], 0)) as call):
+            tmux.set_pr(key, None)
+        call.assert_called_once_with("set-environment", "-t", "=" + tmux.name(key), "-u", "AGENT_MANAGER_PR")
 
 
 class GitHub:
@@ -383,15 +391,14 @@ class EngineTest(unittest.TestCase):
             self.assertTrue(self.engine.scan("mine"))
             query.assert_any_call(MINE)
         self.assertNotIn(MINE, [entry.key for entry in build_entries(self.store, tasks, self.tmux, self.ws, "sessions")])
-        archived, = build_entries(self.store, tasks, self.tmux, self.ws, "archived")
-        self.assertEqual(archived.key, MINE)
-        self.assertEqual({chat.key for chat in archived.chats}, {MINE, edit})
-        self.assertTrue(all(chat.merged_archive for chat in archived.chats))
+        archived = build_entries(self.store, tasks, self.tmux, self.ws, "archived")
+        self.assertEqual({row.identity for row in archived}, {MINE, edit})
+        self.assertTrue(all(row.chat.merged_archive and row.key == MINE for row in archived))
         self.assertIsNone(self.store.closure(MINE))
         self.assertIsNone(tasks.get(edit).get("archived_at"))
         self.store.set("keep-merged:" + edit, True)
         restored = next(row for row in build_entries(self.store, tasks, self.tmux, self.ws, "sessions") if row.key == MINE)
-        self.assertEqual([chat.key for chat in restored.chats], [edit])
+        self.assertEqual(restored.identity, edit)
 
     def test_assignment_scan_archives_reviews_and_reopens_only_auto_archives(self):
         tasks = self.engine.tasks = Tasks(self.store)

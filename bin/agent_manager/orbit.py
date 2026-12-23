@@ -4,7 +4,8 @@ from pathlib import Path
 import subprocess
 import time
 
-from .providers import Error, UUID, binary, parse_json, run
+from .local_checkout import MINT
+from .providers import HOST, Error, UUID, binary, parse_json, run
 
 
 ORIGIN = "https://orbit.corp.stripe.com"
@@ -81,6 +82,15 @@ def minion_fields(session):
     detail = session.get("statusDetail")
     fields = dict(status=state, orbit_detail=detail, error=(detail or "Orbit session failed") if state == "Error" else None)
     properties = session.get("properties", [])
+    # A single Orbit session can work on a stack of PRs, even on one devbox.
+    prs = []
+    for prop in properties:
+        pr = prop.get("pullRequest") or {}
+        number = str(pr.get("number", ""))
+        if (pr.get("origin") == HOST and f"{pr.get('org')}/{pr.get('repo')}" == MINT
+                and number.isascii() and number.isdigit() and not number.startswith("0")):
+            prs.append(f"{MINT}#{number}")
+    fields["orbit_prs"] = list(dict.fromkeys(prs))
     branches = {item["branch"] for prop in properties if (item := prop.get("repoBranch"))
                 and item.get("org") == "stripe-internal" and item.get("repo") == "mint" and item.get("branch")}
     if len(branches) == 1:

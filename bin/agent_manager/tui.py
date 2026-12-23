@@ -23,8 +23,9 @@ from .android_worktrees import (AndroidWorktrees, Checkout, REFRESH as WORKTREE_
                                 WORKTREE_IN_USE, active_processes, directory_identity)
 from .codex import session_times
 from .inbox import QUICK_CAPACITY, is_remote
+from .inbox_store import MINT_EDIT_HINT, is_mint_pr, linked_prs
 from .preview import Block, cells, preview, printable
-from .providers import ACTIVE_MERGE_SUBMISSIONS, Error, GitHub, pr_url
+from .providers import ACTIVE_MERGE_SUBMISSIONS, Error, GitHub, pr_key, pr_url
 from .standalone import title_for
 from .store import CLOSE_GRACE, REVIEWER_LABELS
 from .workspace import git_args
@@ -38,6 +39,7 @@ NEXT_VIEW = (ord("\t"), curses.KEY_RIGHT, ord("l"))
 PREV_VIEW = (curses.KEY_BTAB, curses.KEY_LEFT, ord("h"))
 BACKSPACE = (8, 127, curses.KEY_BACKSPACE)
 ARCHIVE_KEYS = (ord("x"), ord("c"))
+LINK_PR_KEY = ord("p")
 CLEANUP_KEY, FORCE_KEY, CHANGES_KEY = ord("C"), ord("F"), ord("D")
 VIEWS = (("sessions", "Sessions", "s"), ("quick", "Quick", "q"), ("assigned", "Reviews", "r"),
          ("mine", "My PRs", "m"), ("archived", "Archived", "a"), ("worktrees", "Worktrees", "w"))
@@ -45,6 +47,7 @@ TAB_JUMPS = {ord(key): index for index, (_, _, key) in enumerate(VIEWS)}
 TAB_JUMP_HINT = " · ".join(f"{key} {label}" for _, label, key in VIEWS)
 GAP = "  "
 DISK_REFRESH_INTERVAL = 5
+ACTIVITY_REFRESH_INTERVAL = 0.4
 PR_BADGES = {"DRAFT": ("📝", "Draft"), "REVIEW_REQUIRED": ("👀", "Awaiting review"),
              "CHANGES_REQUESTED": ("🔁", "Changes requested"), "CHECKS": ("⏳", "Checks outstanding"),
              "APPROVED": ("✅", "Code owners approved and checks passed"),
@@ -273,11 +276,6 @@ def poll(store, queue):
     return "waiting for the first scan"
 
 
-def review_order(row):
-    assigned = assignment_time(row)
-    return assigned.timestamp() if assigned is not None else float("-inf")
-
-
 def agent_state(row, running, pane_state, working, closed):
     if closed:
         return "closed"
@@ -373,6 +371,7 @@ class Chat:
     attached: bool = False
     merged_archive: bool = False
     custom_title: str | None = None
+    pinned_at: float = 0
 
     @property
     def key(self):
@@ -394,8 +393,8 @@ class Entry:
     key: str
     title: str
     pr: dict | None = None
-    chats: list[Chat] = field(default_factory=list)
-    child: Chat | None = None
+    chat: Chat | None = None
+    prs: dict = field(default_factory=dict)
     worktree: Checkout | None = None
     worktree_stat: os.stat_result | None = None
     worktree_size: dict | None = None
@@ -403,15 +402,19 @@ class Entry:
 
     @property
     def identity(self):
-        return self.key, self.child.key if self.child else None
+        return self.chat.key if self.chat else self.key
 
     @property
-    def chat(self):
-        return self.child or (self.chats[0] if self.chats else None)
+    def assigned(self):
+        return max((date for pr in self.prs.values() if pr and (date := assignment_time(pr))), default=None)
+
+    @property
+    def pinned_at(self):
+        return self.chat.pinned_at if self.chat else 0
 
     @property
     def waiting(self):
-        return any(chat.state == "Waiting" for chat in ([self.child] if self.child else self.chats))
+        return bool(self.chat and self.chat.state == "Waiting")
 
     @property
     def at(self):
@@ -420,83 +423,90 @@ class Entry:
                 return timestamp(self.worktree.pr.get("updated_at"))
             return self.worktree_stat.st_mtime if self.worktree_stat else 0
         pr = (self.pr or {}).get("pr") or {}
-        return max((chat.at for chat in self.chats), default=timestamp(pr.get("updated_at")))
+        return self.chat.at if self.chat else timestamp(pr.get("updated_at"))
 
     @property
     def mine(self):
         return bool(self.pr and self.pr["mine"])
 
 
-def build_entries(store, tasks, tmux, workspace, view):
-    prs = {row["key"]: row for row in store.rows(include_inactive=True)}
-    closed, legacy = {}, []
-    if view != "quick":
-        closed = store.closed_sessions()
-        legacy = [row for row in prs.values() if row["seeded"] or row["thread"]] + store.sessions()
-    task_rows = [row for row in tasks.rows() if view != "quick" or row["kind"] == "quick"]
-    custom_titles = store.session_titles()
-    updates, creations, working = session_times(row.get("thread") for row in (*legacy, *task_rows)
-                                               if "kind" not in row or not is_remote(row))
+def read_activity(tmux, threads):
+    updates, creations, working = session_times(threads)
     try:
-        sessions = tmux.sessions() if legacy or any(not is_remote(row) for row in task_rows) else {}
+        sessions = tmux.sessions()
         panes = tmux.pane_states() if sessions else {}
     except Error:
         sessions, panes = {}, {}
-    groups = {}
+    return updates, creations, working, sessions, panes
 
-    def add(key, chat=None):
-        pr = prs.get(key)
-        standalone_title = chat.data["title"] if chat else key
-        entry = groups.setdefault(key, Entry(key, pr["title"] if pr else standalone_title, pr))
-        if chat:
-            chat.custom_title = custom_titles.get(chat.key)
-            entry.chats.append(chat)
 
-    def visible(pr):
-        if view == "mine":
-            return bool(pr and pr["mine"] and (pr["pr"] or {}).get("state", "open") == "open")
-        if view == "assigned":
-            return bool(pr and pr["assigned"] is not None and (pr["pr"] or {}).get("state", "open") == "open")
-        return view in ("sessions", "quick")
+def build_entries(store, tasks, tmux, workspace, view, *, observe=None, archive_changes=None):
+    prs = {row["key"]: row for row in store.rows(include_inactive=True)}
+    archive_changes = archive_changes or {}
+    closed, legacy = {}, []
+    if view != "quick":
+        closed = store.closed_sessions()
+        legacy_links = store.legacy_links()
+        legacy = [row for row in prs.values() if row["seeded"] or row["thread"]] + store.sessions()
+        for row in legacy:
+            key = row["key"]
+            row["pr_links"] = legacy_links.get(key, [key] if key in prs else [])
+            if key in archive_changes:
+                if (at := archive_changes[key]) is None:
+                    closed.pop(key, None)
+                else:
+                    closed[key] = {"closed_at": at, "cleanup_error": None}
+    task_rows = [row for row in tasks.rows() if view != "quick" or row["kind"] == "quick"]
+    custom_titles = store.session_titles()
+    pins = store.session_pins()
+    threads = tuple(row.get("thread") for row in (*legacy, *task_rows)
+                    if "kind" not in row or not is_remote(row))
+    activity = (observe(threads) if observe else read_activity(tmux, threads)) if threads else None
+    updates, creations, working, sessions, panes = activity or ({}, {}, set(), {}, {})
+    entries = []
 
-    def merged_archive(pr, key):
-        meta = (pr or {}).get("pr") or {}
-        if meta.get("state") == "merged" and not store.setting("keep-merged:" + key):
-            return timestamp(meta.get("merged_at")) or timestamp(meta.get("updated_at")) or 0.0
+    def add(chat):
+        links = {key: prs.get(key) for key in linked_prs(chat.data)}
+        if view in ("mine", "assigned") and not any(
+                pr and (pr["mine"] if view == "mine" else pr["assigned"] is not None)
+                and (pr["pr"] or {}).get("state", "open") == "open" for pr in links.values()):
+            return
+        chat.custom_title = custom_titles.get(chat.key)
+        chat.pinned_at = pins.get(chat.key, 0)
+        primary = next(iter(links), chat.key)
+        entries.append(Entry(primary, chat.title, links.get(primary), chat, links))
+
+    def merged_archive(row):
+        keys = linked_prs(row)
+        if not keys or row["key"] in archive_changes:
+            return None
+        metadata = [(prs.get(key) or {}).get("pr") or {} for key in keys]
+        if all(pr.get("state") == "merged" for pr in metadata) and not store.setting("keep-merged:" + row["key"]):
+            return max(timestamp(pr.get("merged_at")) or timestamp(pr.get("updated_at")) for pr in metadata)
         return None
 
-    for key, pr in prs.items():
-        checking_authored = pr["mine"] and pr["pr"] is None
-        if (view not in ("quick", "archived") and not checking_authored and visible(pr)
-                and (pr["pr"] or {}).get("state", "open") == "open"
-                and (pr["mine"] or (pr["assigned"] is not None and key not in closed))):
-            add(key)
     for row in legacy:
         key, thread = row["key"], row["thread"]
         pr = prs.get(key)
         closure = closed.get(key)
         if closure and closure["closed_at"] is None:
             continue
-        merged = merged_archive(pr, key) if not closure else None
+        merged = merged_archive(row) if not closure else None
         archived = bool(closure) or merged is not None
         if archived != (view == "archived"):
-            continue
-        if not archived and not visible(pr):
             continue
         name = tmux.name(key)
         state = agent_state(row, name in sessions, panes.get(name), thread in working, archived).title()
         at = (closure["closed_at"] if closure else merged if merged is not None else
               updates.get(thread) or creations.get(thread) or row.get("created_at", 0))
         writable = bool(row.get("repo") or (pr and (pr["mine"] or pr["edit"]) and workspace.has_checkout(key)))
-        add(key, Chat(row, state, at, archived, True, writable, sessions.get(name, False),
-                      merged_archive=merged is not None))
+        add(Chat(row, state, at, archived, True, writable, sessions.get(name, False),
+                 merged_archive=merged is not None))
     for row in task_rows:
-        pr = prs.get(row["pr_key"])
-        merged = merged_archive(pr, row["key"]) if not row.get("archived_at") else None
-        archived = bool(row.get("archived_at")) or merged is not None
+        archived_at = archive_changes.get(row["key"], row.get("archived_at"))
+        merged = merged_archive(row) if archived_at is None else None
+        archived = archived_at is not None or merged is not None
         if archived != (view == "archived"):
-            continue
-        if not archived and not visible(pr):
             continue
         thread = row.get("thread")
         at, state, attached = timestamp(row.get("chat_at")), row["status"], False
@@ -504,20 +514,18 @@ def build_entries(store, tasks, tmux, workspace, view):
             name = tmux.name(row.get("pane_key") or row["key"])
             attached = sessions.get(name, False)
             at = max(at, updates.get(thread, 0)) or creations.get(thread)
-            if row["phase"] == "live":
+            if row["phase"] == "live" and activity is not None:
                 state = ((panes.get(name) or ("working" if thread in working else "ready")).title()
                          if name in sessions else "Saved" if thread else "Stopped")
-        add(row["pr_key"] or row["key"], Chat(
-            row, "Archived" if archived else state, row.get("archived_at") or merged or at or row["created_at"],
-            archived, writable=row["kind"] in ("edit", "android"), attached=attached, merged_archive=merged is not None))
-    entries = list(groups.values())
-    for entry in entries:
-        entry.chats.sort(key=lambda chat: (entry.mine and chat.writable,
-                                          chat.state == "Waiting", chat.at), reverse=True)
-    if view == "assigned":
-        entries.sort(key=lambda entry: (entry.waiting, review_order(entry.pr)), reverse=True)
-    else:
-        entries.sort(key=lambda entry: (entry.waiting, bool(entry.chat), entry.at), reverse=True)
+        add(Chat(row, "Archived" if archived else state, archived_at or merged or at or row["created_at"],
+                 archived, writable=row["kind"] in ("edit", "android"), attached=attached, merged_archive=merged is not None))
+    def sort_key(entry):
+        at = entry.at
+        if view == "assigned":
+            at = assigned.timestamp() if (assigned := entry.assigned) else float("-inf")
+        return entry.pinned_at, entry.waiting, at
+
+    entries.sort(key=sort_key, reverse=True)
     return entries
 
 
@@ -527,10 +535,14 @@ def match_entry(entry, query):
         text = " ".join((entry.key, tree.key or "", tree.branch, pr.get("state", ""),
                          pr.get("title", ""))).casefold()
         return all(term in text for term in query.casefold().split())
-    pr = (entry.pr or {}).get("pr") or {}
-    text = " ".join((entry.key, entry.title, "@" + (pr.get("author") or ""),
-                     *(" ".join((chat.title, TYPES[chat.kind],
-                                 str(chat.data.get("repo") or "").rsplit("/", 1)[-1])) for chat in entry.chats))).casefold()
+    parts = [entry.key, entry.title]
+    if entry.chat:
+        parts.extend((entry.chat.key, entry.chat.title, TYPES[entry.chat.kind],
+                      str(entry.chat.data.get("repo") or "").rsplit("/", 1)[-1]))
+    for key, info in (entry.prs or {entry.key: entry.pr}).items():
+        pr = (info or {}).get("pr") or {}
+        parts.extend((key, (info or {}).get("title", ""), "@" + (pr.get("author") or "")))
+    text = " ".join(parts).casefold()
     return all(term in text for term in query.casefold().split())
 
 
@@ -575,30 +587,30 @@ def table_values(entry, view, now):
     chat, pr = entry.chat, (entry.pr or {}).get("pr") or {}
     author = pr.get("author")
     author_label = f"@{author}" if author else "—"
-    state = "Waiting" if entry.waiting else chat.state if chat else "No session"
+    state = chat.state
     if state in ICONS:
         state = f"{ICONS[state]} {state}"
     if chat and chat.archived:
         row = chat.data
         state = ("Cleanup blocked" if row.get("cleanup_error") else
                  "Collected" if row.get("collected_at") else "Kept" if chat.merged_archive else state)
-    label = entry.key.removeprefix("stripe-internal/") if "#" in entry.key else "—"
+    label = next(iter(entry.prs), "").removeprefix("stripe-internal/") or "—"
+    if len(entry.prs) > 1:
+        label = f"+{len(entry.prs) - 1} " + label
     if label != "—" and (badge := pr_badge(pr, fresh=not (entry.pr or {}).get("scan_error"))):
         label = f"{badge[0]} {label}"
-    title = chat.title if chat and (entry.child or chat.custom_title) else entry.title
-    if entry.child:
-        title = "↳ " + title
-    else:
-        if len(entry.chats) > 1:
-            title = f"[{len(entry.chats)} chats] " + title
-        if chat and chat.data.get("brief_head") and pr.get("head") and chat.data["brief_head"] != pr["head"]:
-            title = "[brief stale] " + title
+    title = entry.title
+    if chat and chat.data.get("brief_head") and (chat.data.get("brief_pr", chat.data.get("pr_key")) != entry.key
+            or pr.get("head") and chat.data["brief_head"] != pr["head"]):
+        title = "[brief stale] " + title
+    if entry.pinned_at:
+        title = "* " + title
     if view == "assigned":
-        date = assignment_time(entry.pr)
+        date = entry.assigned
         return state, author_label, elapsed(date, now) if date else "—", label, title
     at = parse_date(chat.at) if chat and chat.at else None
     age = elapsed(at, now) if at else "—"
-    kind = TYPES[chat.kind] if chat else ("My PR" if entry.mine else "Review")
+    kind = TYPES[chat.kind]
     if view == "archived":
         return state, kind, author_label, label, age, title
     if view == "sessions" and kind == "Review" and author:
@@ -647,6 +659,8 @@ def task_details(row, *, title=None):
               ("Created", local_date(parse_date(row["created_at"]))))
     blocks = [Block(title or row["title"], "title")]
     blocks.extend(Block(f"{label}: {value}", "field") for label, value in fields if value)
+    blocks.extend(Block(("Primary PR: " if i == 0 else "PR: ") + pr_url(key), "field")
+                  for i, key in enumerate(linked_prs(row)))
     for name in ("error", "cleanup_error"):
         if row.get(name):
             blocks.append(Block(row[name], "warning"))
@@ -901,6 +915,41 @@ def open_url(url):
     subprocess.run(["/usr/bin/open", url], check=True)
 
 
+def pick_pr(win, entry, *, remove=False):
+    """Choose a link without changing the session's primary PR."""
+    keys = list(entry.prs)
+    index = 0
+    action = "Unlink" if remove else "View"
+    while keys:
+        height, _ = win.getmaxyx()
+        room = max(1, height - 4)
+        start = max(0, index - room + 1)
+        win.erase()
+        line(win, 0, f"{action} PR · {entry.title}", curses.A_BOLD)
+        line(win, 1, f"{index + 1}/{len(keys)} · P cycles the primary PR in the inbox")
+        for i in range(start, min(len(keys), start + room)):
+            key = keys[i]
+            info = entry.prs[key] or {}
+            pr = info.get("pr") or {}
+            label = key.removeprefix("stripe-internal/")
+            suffix = "  [primary]" if i == 0 else ""
+            title = info.get("title") or pr.get("title") or ""
+            line(win, 2 + i - start, f"{label}{suffix}  {title}", curses.A_REVERSE if i == index else 0)
+        if remove:
+            line(win, height - 2, "Only removes the link from this session.")
+        line(win, height - 1, f"↑/↓ or j/k select · Enter {action.lower()} · Esc cancel", curses.A_REVERSE)
+        win.refresh()
+        key, _ = press(win)
+        if key in (27, ord("q")):
+            return None
+        if key in ENTER:
+            return keys[index]
+        if key in UP:
+            index = max(0, index - 1)
+        elif key in DOWN:
+            index = min(len(keys) - 1, index + 1)
+
+
 def open_chat(win, chat, tasks, inbox, engine, standalone):
     """Open a chat, or return False while preparation is pending."""
     key, row = chat.key, chat.data
@@ -935,13 +984,26 @@ def open_chat(win, chat, tasks, inbox, engine, standalone):
     return True
 
 
+def save_archive(store, tasks, chat, *, archived, merged):
+    if not chat.merged_archive:
+        if chat.legacy:
+            (store.close_session if archived else store.unclose_session)(chat.key)
+        else:
+            tasks.archive(chat.key, archived)
+    if not archived and merged:
+        store.set("keep-merged:" + chat.key, True)
+
+
 HELP = [
-    Block("Inbox keys", "title"), Block("↑/↓ or j/k select · gg top · G bottom · Tab/←/→/h/l change tab · Space expand linked chats"),
+    Block("Inbox keys", "title"), Block("↑/↓ or j/k select · gg top · G bottom · Tab/←/→/h/l change tab"),
     Block("g then tab key: " + TAB_JUMP_HINT + " · g Esc cancel"),
-    Block("Enter open or prepare · o open review or Minion · e edit authored PR · v GitHub · d details"),
+    Block("Enter or o open the session · v or Space view a PR or choose among linked PRs"),
+    Block("p add PR · - unlink PR · P cycle primary PR for tmux prefix+g"),
+    Block("e edit authored PR · d details · +N in the PR column counts additional links"),
     Block("n New Codex session · a Edit Android prompt · m Edit Mint Minion prompt"),
     Block("In Vim: :wq save · :cq cancel   |   In the inbox: / start a new filter · Esc clear filter · r rescan"),
     Block("s paste a PR link and assign it to yourself"),
+    Block("* pin or unpin the selected session · Most recently pinned first"),
     Block("PR: " + " · ".join(f"{icon} {name}" for icon, name in PR_BADGES.values())),
     Block("t rename session · x/c archive · u restore from Archived · ! waiting bell · i backend status · q quit"),
     Block("In Archived: C preview worktree cleanup and estimated space"),
@@ -954,8 +1016,26 @@ HELP = [
 
 def ui(store, workspace, tmux, engine, standalone, *, tasks, inbox, scanner_error="", initial=None):
     android_worktrees = AndroidWorktrees(inbox)
+    archive_jobs = {}
+    relink_job = None
+
+    def archive_error(at, future):
+        try:
+            future.result()
+        except (Error, OSError, ValueError, sqlite3.Error) as exc:
+            action = "archive" if at is not None else "restore"
+            return f"Could not {action} session: {exc}"
+
+    def relink_notice(action, target, future):
+        try:
+            warning = future.result()
+            text = {"add": "Linked", "remove": "Unlinked", "primary": "Primary PR"}[action]
+            return True, f"{text} {target}" + (f" · {warning}" if warning else "")
+        except (Error, KeyError, OSError, ValueError, sqlite3.Error) as exc:
+            return False, f"Could not update PR links: {exc}"
 
     def loop(win):
+        nonlocal relink_job
         try:
             curses.curs_set(0)
         except curses.error:
@@ -964,17 +1044,46 @@ def ui(store, workspace, tmux, engine, standalone, *, tasks, inbox, scanner_erro
         win.keypad(True)
         win.timeout(400)
         view, selected, selected_id, notice = 0, 0, None, ""
-        query, saved_query, expanded = "", None, set()
+        query, saved_query = "", None
         sound = store.setting("attention:bell", False)
         prior_waiting = None
         pending = None
         jump_pending = False
         cleanup_job, cleanup_report = None, None
+        activity, activity_job, next_activity_check = None, None, 0
         initial_target = initial
         refresh_entries = True
         next_disk_check, free_space = 0, "Free: —"
+
+        def observe(threads):
+            nonlocal activity, activity_job, next_activity_check
+            # Render with the last sample while the worker reads tmux and Codex history.
+            if activity_job and activity_job.done():
+                activity = activity_job.result()
+                activity_job = None
+            tick = time.monotonic()
+            if activity_job is None and tick >= next_activity_check:
+                activity_job = activity_worker.submit(read_activity, tmux, threads)
+                next_activity_check = tick + ACTIVITY_REFRESH_INTERVAL
+            return activity
+
         while True:
+            if relink_job and relink_job[-1].done():
+                session, source_view, action, target, future = relink_job
+                relink_job = None
+                linked, notice = relink_notice(action, target, future)
+                if (linked and action == "add" and view == source_view and VIEWS[view][0] == "archived"
+                        and selected_id in (session, None) and saved_query is None and not jump_pending):
+                    view, selected_id, query = 0, session, ""
+                refresh_entries = True
             mode = VIEWS[view][0]
+            for session, (at, future) in list(archive_jobs.items()):
+                if not future.done():
+                    continue
+                del archive_jobs[session]
+                refresh_entries = True
+                if error := archive_error(at, future):
+                    notice = error
             if cleanup_job and cleanup_job[1].done():
                 stage, future = cleanup_job
                 cleanup_job = None
@@ -1003,7 +1112,11 @@ def ui(store, workspace, tmux, engine, standalone, *, tasks, inbox, scanner_erro
                     measurements = store.setting(WORKTREE_SIZES, {})
                     entries = worktree_entries(inventory, measurements.get("rows", {}), android_worktrees.removals())
                 else:
-                    entries = build_entries(store, tasks, tmux, workspace, mode)
+                    # Show queued archive changes immediately; the next refresh
+                    # reads the committed state or rolls back a failed save.
+                    changes = {key: at for key, (at, _) in archive_jobs.items()}
+                    entries = build_entries(store, tasks, tmux, workspace, mode, observe=observe,
+                                            archive_changes=changes)
                 quick = f"Quick: {store.setting('quick:ready', 0)}/{QUICK_CAPACITY} ready"
                 android_error = store.setting("android:error")
                 android_state = ("ready" if store.setting("android:ready") else
@@ -1039,54 +1152,38 @@ def ui(store, workspace, tmux, engine, standalone, *, tasks, inbox, scanner_erro
                     status = "Merged chats are kept · Android PR checkouts are managed in Worktrees"
             refresh_entries = True
             if initial_target:
-                pair = next(((entry, chat) for entry in entries for chat in entry.chats
-                             if chat.key == initial_target), None)
-                if pair:
-                    parent, chat = pair
-                    selected_id = parent.identity if parent.chat == chat else (parent.key, chat.key)
-                    if selected_id[1]:
-                        expanded.add(parent.key)
-                    pending = (selected_id, chat.key)
-                elif any(entry.key == initial_target for entry in entries):
-                    selected_id = (initial_target, None)
-                    entry = next(item for item in entries if item.key == initial_target)
-                    if entry.chat:
-                        pending = (selected_id, entry.chat.key)
-                    elif entry.mine and not scanner_error:
-                        pending = (selected_id, tasks.create("edit", title=entry.title, pr=entry.key))
-                        initial_target = None
-                        continue
+                entry = next((item for item in entries if item.identity == initial_target), None)
+                if entry is None:
+                    entry = next((item for item in entries if initial_target in item.prs), None)
+                if entry:
+                    selected_id = pending = entry.identity
+                elif is_mint_pr(initial_target):
+                    notice = MINT_EDIT_HINT
+                elif (pr := store.one(initial_target)) and pr["mine"] and not scanner_error:
+                    selected_id = pending = tasks.create("edit", title=pr["title"], pr=initial_target)
+                    initial_target = None
+                    continue
                 else:
                     notice = "This session is not active. Check Archived."
                 initial_target = None
             total = len(entries)
-            waiting = {chat.key for entry in entries for chat in entry.chats
-                       if chat.state == "Waiting" and not chat.attached}
-            if mode in ("sessions", "quick"):
+            waiting = {item.identity for item in entries if item.waiting and not item.chat.attached}
+            if mode in ("sessions", "quick") and (activity is not None or activity_job is None):
                 if sound and prior_waiting is not None and waiting - prior_waiting:
                     curses.beep()
                 prior_waiting = waiting
-            rows = []
-            for entry in entries:
-                if match_entry(entry, query):
-                    rows.append(entry)
-                    if entry.key in expanded:
-                        rows.extend(Entry(entry.key, entry.title, entry.pr, entry.chats, chat)
-                                    for chat in entry.chats)
+            rows = [entry for entry in entries if match_entry(entry, query)]
             retained = next((i for i, row in enumerate(rows) if row.identity == selected_id), None)
-            if retained is None and selected_id and selected_id[0].startswith("session-"):
-                # Linking a Quick chat changes the row's key to the PR identity.
-                retained = next((i for i, row in enumerate(rows) if row.chat and row.chat.key == selected_id[0]), None)
             selected = retained if retained is not None else min(selected, max(0, len(rows) - 1))
             row = rows[selected] if rows else None
             selected_id = row.identity if row else None
             chat = row.chat if row else None
+            pr_action = "add PR" if row and row.prs else "attach PR"
             if pending:
-                identity, key = pending
-                target = next((item for item in row.chats if item.key == key), None) if row else None
+                target = chat if selected_id == pending else None
                 ready = target and (target.data.get("url") if target.kind == "minion" else
                                     target.state in ("Ready", "Waiting", "Working", "Saved"))
-                if identity != selected_id or not target:
+                if not target:
                     pending = None
                 elif ready:
                     try:
@@ -1147,13 +1244,15 @@ def ui(store, workspace, tmux, engine, standalone, *, tasks, inbox, scanner_erro
             if not rows:
                 empty = "quick sessions" if mode == "quick" else VIEWS[view][1].lower()
                 line(win, 3, "No matches" if query else f"No {empty} yet")
-            filtered = sum(match_entry(entry, query) for entry in entries)
+            filtered = len(rows)
             cleanup_status = ""
             if cleanup_job and mode in ("archived", "worktrees"):
                 cleanup_status = ("Checking worktrees and estimating space…" if cleanup_job[0].endswith("estimate") else
                                   "Collecting worktrees…")
             feedback = (f"/{query} · {filtered}/{total}" if saved_query is not None else
-                        notice or cleanup_status or (chat.data.get("error") if chat else "") or
+                        notice or ("Checking PR link…" if relink_job else "") or
+                        ("Saving archive changes…" if archive_jobs else "") or cleanup_status or
+                        (chat.data.get("error") if chat else "") or
                         ((row.worktree_removal or {}).get("error") if row else "") or
                         (row.worktree.note if row and row.worktree else "") or
                         (f"/{query} · {filtered}/{total}" if query else ""))
@@ -1165,10 +1264,20 @@ def ui(store, workspace, tmux, engine, standalone, *, tasks, inbox, scanner_erro
                 enter_hint = "Enter apply filter" if mode == "worktrees" else "Enter open"
                 line(win, height - 2, f"Type to filter · ↑/↓ select · {enter_hint} · / clear · Esc cancel", curses.A_REVERSE)
             else:
-                line(win, height - 2, ("D changes · F queue removal · u clear request · S sizes · C cleanup" if mode == "worktrees" else
-                     "u restore · t rename · C worktree cleanup" if mode == "archived" else
-                     "Enter open · t rename · n New Codex · a Android · m Mint · x/c archive") + " · / filter · ? keys", curses.A_REVERSE)
-                line(win, height - 1, "Tab/←/→/h/l tabs · g jump · s assign to me · v PR · d details · r rescan · i status")
+                pin_action = "* unpin" if chat and chat.pinned_at else "* pin"
+                if mode == "worktrees":
+                    actions = "D changes · F queue removal · u clear request · S sizes · C cleanup"
+                elif mode == "archived":
+                    actions = f"u restore · {pin_action} · p {pr_action} · t rename · C worktree cleanup"
+                else:
+                    actions = f"Enter open · {pin_action} · t rename · n new · a Android · m Mint · x/c archive"
+                hints = actions + " · / filter · ? keys"
+                if text_width(hints) >= width:
+                    hints = actions.replace(" · ", "  ") + "  /  ? keys"
+                line(win, height - 2, hints, curses.A_REVERSE)
+                shortcuts = (f"o session · v PR · p {pr_action} · - unlink · P primary · d details · Tab tabs"
+                             if mode != "worktrees" else "Tab tabs · g jump · v PR · d details · r rescan · i status")
+                line(win, height - 1, shortcuts)
             win.refresh()
             key, raw = press(win)
             if key is None:
@@ -1202,7 +1311,7 @@ def ui(store, workspace, tmux, engine, standalone, *, tasks, inbox, scanner_erro
                 jump_pending = True
                 refresh_entries = False
                 continue
-            if key in (*NAVIGATE, *NEXT_VIEW, *PREV_VIEW, *ARCHIVE_KEYS, 27) or key in map(ord, "/namst"):
+            if key in (*NAVIGATE, *NEXT_VIEW, *PREV_VIEW, *ARCHIVE_KEYS, LINK_PR_KEY, 27) or key in map(ord, "/namst*P-"):
                 pending = None
             try:
                 if target_view is not None or key in (*NEXT_VIEW, *PREV_VIEW):
@@ -1292,6 +1401,38 @@ def ui(store, workspace, tmux, engine, standalone, *, tasks, inbox, scanner_erro
                         target = GitHub().assign_self(link)
                         store.set("scan:assigned", True)
                         notice = f"Assigned {target} to you · Reviews refresh queued"
+                elif key in (LINK_PR_KEY, ord("-"), ord("P")):
+                    if relink_job:
+                        notice = "A PR link change is already in progress."
+                    elif not chat:
+                        notice = "Select a session to manage PR links."
+                    elif chat.key in archive_jobs:
+                        notice = "Wait for this session's archive change to finish."
+                    else:
+                        links = list(row.prs)
+                        if key == LINK_PR_KEY:
+                            link = compose(win, "PR link", submit=pr_action)
+                            if not link:
+                                continue
+                            action, target = "add", pr_key(link.strip())
+                        elif key == ord("-"):
+                            if not links:
+                                raise Error("This session has no linked PRs.")
+                            action, target = "remove", pick_pr(win, row, remove=True)
+                            if not target:
+                                continue
+                        else:
+                            if len(links) < 2:
+                                raise Error("Link another PR with p to cycle the primary.")
+                            action, target = "primary", links[1]
+                        future = relink_worker.submit(inbox.change_links, chat.data, links, action, target,
+                                                      legacy=chat.legacy)
+                        relink_job = (chat.key, view, action, target, future)
+                elif key == ord("*"):
+                    if chat:
+                        store.set_session_pinned(chat.key, not chat.pinned_at)
+                    else:
+                        notice = "Select a session to pin."
                 elif key == ord("t"):
                     if not chat:
                         notice = "Select a session to rename."
@@ -1303,14 +1444,14 @@ def ui(store, workspace, tmux, engine, standalone, *, tasks, inbox, scanner_erro
                     target = inbox.new_quick()
                     if mode != "quick":
                         view = 0
-                    selected_id, query = (target, None), ""
+                    selected_id, query = target, ""
                     with terminal(win):
                         tmux.attach(target)
                 elif raw in LAUNCH:
                     kind, label = LAUNCH[raw]
                     if prompt := edit_in_editor(win, f"{kind}-prompt.md"):
                         target = inbox.new_android(prompt) if kind == "android" else tasks.create(kind, prompt=prompt)
-                        view, selected_id, query = 0, (target, None), ""
+                        view, selected_id, query = 0, target, ""
                         notice = f"{label} queued"
                     else:
                         notice = f"{label} launch canceled"
@@ -1326,20 +1467,21 @@ def ui(store, workspace, tmux, engine, standalone, *, tasks, inbox, scanner_erro
                     preview(win, blocks, up=UP, down=DOWN, back=(*ENTER, ord("q"), 27))
                 elif row and row.worktree:
                     tree = row.worktree
-                    if key in (ord("v"), *ENTER) and tree.key:
+                    if key == ord("v") and tree.key:
                         open_url(pr_url(tree.key))
                     elif key == ord("d"):
                         preview(win, worktree_details(row, tmux), up=UP, down=DOWN, back=(*ENTER, ord("q"), 27))
                     elif key == CHANGES_KEY:
                         show_worktree_changes(win, row)
-                elif row and key == ord(" ") and len(row.chats) > 1:
-                    if row.key in expanded:
-                        expanded.remove(row.key)
-                        selected_id = (row.key, None)
-                    else:
-                        expanded.add(row.key)
-                elif row and key == ord("v") and "#" in row.key:
-                    open_url(pr_url(row.key))
+                elif row and key in (ord("v"), ord(" ")):
+                    if not row.prs:
+                        notice = "No linked PRs. Press p to attach one."
+                    elif target := (pick_pr(win, row) if len(row.prs) > 1 else next(iter(row.prs))):
+                        open_url(pr_url(target))
+                elif chat and relink_job and chat.key == relink_job[0] and key in (*ARCHIVE_KEYS, *ENTER, ord("u"), ord("o"), ord("e")):
+                    notice = "Wait for this session's PR change to finish."
+                elif chat and chat.key in archive_jobs and key in (*ARCHIVE_KEYS, *ENTER, ord("u"), ord("o"), ord("e")):
+                    notice = "Saving this session's archive change…"
                 elif row and key == ord("d"):
                     blocks = detail_blocks(store, workspace, row.pr) if row.pr else []
                     if chat:
@@ -1349,7 +1491,9 @@ def ui(store, workspace, tmux, engine, standalone, *, tasks, inbox, scanner_erro
                             blocks += detail_blocks(store, workspace, {**chat.data, "title": chat.title})
                         elif chat.custom_title:
                             blocks.append(Block(f"Session title: {chat.title}", "field"))
-                        if chat.merged_archive:
+                        if chat.key in archive_jobs:
+                            blocks.append(Block("Saving this session's archive change…", "field"))
+                        elif chat.merged_archive:
                             blocks.append(Block("PR merged. Chat kept. See Worktrees for Android checkout cleanup.", "field"))
                         elif chat.legacy and chat.archived:
                             closure = store.closure(chat.key)
@@ -1360,49 +1504,46 @@ def ui(store, workspace, tmux, engine, standalone, *, tasks, inbox, scanner_erro
                             back=(*ENTER, ord("q"), 27))
                 elif row and mode == "archived":
                     if key == ord("u") and chat:
-                        if not chat.merged_archive:
-                            if chat.legacy:
-                                store.unclose_session(chat.key)
-                            else:
-                                tasks.archive(chat.key, False)
-                        if ((row.pr or {}).get("pr") or {}).get("state") == "merged":
-                            store.set("keep-merged:" + chat.key, True)
-                        view, selected_id, query = 0, (row.key, None), ""
-                        notice = "Restored to Sessions"
+                        merged = ((row.pr or {}).get("pr") or {}).get("state") == "merged"
+                        archive_jobs[chat.key] = (None, archive_worker.submit(
+                            save_archive, store, tasks, chat, archived=False, merged=merged))
+                        view, selected_id, query = 0, row.identity, ""
                     elif key in ENTER:
                         notice = "Press u to restore this session"
                 elif row and chat and key in ARCHIVE_KEYS:
-                    if chat.legacy:
-                        store.close_session(chat.key)
-                    else:
-                        tasks.archive(chat.key)
-                    notice = "Moved to Archived"
+                    archive_jobs[chat.key] = (time.time(), archive_worker.submit(
+                        save_archive, store, tasks, chat, archived=True, merged=False))
                 elif row and key == ord("e") and row.pr:
                     if not row.mine:
                         raise Error("Editable sessions are for authored PRs")
-                    editable = next((item for item in row.chats if item.writable), None)
-                    if editable and open_chat(win, editable, tasks, inbox, engine, standalone):
+                    if is_mint_pr(row.key):
+                        raise Error(MINT_EDIT_HINT)
+                    target = chat.key if chat.writable else tasks.create("edit", title=row.pr["title"], pr=row.key)
+                    if target != chat.key:
+                        view, selected_id, query = 0, target, ""
+                    elif open_chat(win, chat, tasks, inbox, engine, standalone):
                         continue
-                    target = (editable.key if editable else
-                              tasks.create("edit", title=row.title, pr=row.key))
-                    pending = (selected_id, target)
+                    pending = target
                     notice = "Preparing a writable session…"
-                elif row and (key in ENTER or key == ord("o") and chat and chat.kind in ("review", "minion")):
-                    if chat:
-                        if not open_chat(win, chat, tasks, inbox, engine, standalone):
-                            pending = (selected_id, chat.key)
-                            notice = chat.data.get("error") or "Preparing session…"
-                    elif row.mine:
-                        target = tasks.create("edit", title=row.title, pr=row.key)
-                        pending = (selected_id, target)
-                        notice = "Preparing a writable session…"
-                    elif row.pr and row.pr.get("assigned") is not None:
-                        notice = "Waiting for the scanner to warm this review"
+                elif chat and key in (*ENTER, ord("o")):
+                    if not open_chat(win, chat, tasks, inbox, engine, standalone):
+                        pending = chat.key
+                        notice = chat.data.get("error") or "Preparing session…"
             except (Error, OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError) as exc:
                 notice = str(exc)
 
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="worktree-cleanup") as cleanup_worker:
+    with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="worktree-cleanup") as cleanup_worker,
+          ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-archive") as archive_worker,
+          ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-relink") as relink_worker,
+          ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-activity") as activity_worker):
         try:
             curses.wrapper(loop)
         finally:
             inbox.stop.set()
+    # Finish queued writes on exit, and report any errors that arrived after curses closed.
+    for at, future in archive_jobs.values():
+        if error := archive_error(at, future):
+            print(f"agent-manager: {error}", file=sys.stderr)
+    if relink_job:
+        _, notice = relink_notice(*relink_job[-3:])
+        print(f"agent-manager: {notice}", file=sys.stderr)

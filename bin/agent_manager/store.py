@@ -18,6 +18,8 @@ REVIEWER_LABELS = {DEFAULT_REVIEWER: "Auto-review", "user": "Ask me"}
 CLOSE_GRACE = 24 * 60 * 60
 REVIEW_ARCHIVE = "review-archive:"
 SESSION_TITLE = "session-title:"
+SESSION_PIN = "session-pin:"
+SESSION_LINKS = "session-links:"
 
 
 def slug(key):
@@ -220,8 +222,8 @@ class Store:
                 else:
                     # The next PR scan must not recreate a session the user closed.
                     db.execute("UPDATE closed_sessions SET closed_at=NULL, cleanup_error=NULL WHERE key=?", (key,))
-            db.executemany("DELETE FROM settings WHERE key=?",
-                           [(prefix + key,) for prefix in ("prompt:", "start:", "reviewer:", REVIEW_ARCHIVE, SESSION_TITLE)])
+            prefixes = ("prompt:", "start:", "reviewer:", REVIEW_ARCHIVE, SESSION_TITLE, SESSION_PIN, SESSION_LINKS)
+            db.executemany("DELETE FROM settings WHERE key=?", [(prefix + key,) for prefix in prefixes])
 
     def add_session(self, key, title, cwd, repo, *, prompt=None, pending=False):
         with self.connect() as db:
@@ -266,9 +268,28 @@ class Store:
         return self.setting(SESSION_TITLE + key)
 
     def session_titles(self):
+        return self._session_settings(SESSION_TITLE)
+
+    def set_session_pinned(self, key, pinned):
+        if pinned:
+            self.set(SESSION_PIN + key, time.time())
+        else:
+            self.take(SESSION_PIN + key)
+
+    def legacy_links(self):
+        return self._session_settings(SESSION_LINKS)
+
+    def legacy_primary(self, key):
+        links = self.setting(SESSION_LINKS + key, [key] if "#" in key else [])
+        return links[0] if links else None
+
+    def session_pins(self):
+        return self._session_settings(SESSION_PIN)
+
+    def _session_settings(self, prefix):
         with self.connect() as db:
-            return {row["key"].removeprefix(SESSION_TITLE): json.loads(row["value"])
-                    for row in db.execute("SELECT key, value FROM settings WHERE key GLOB ?", (SESSION_TITLE + "*",))}
+            return {row["key"].removeprefix(prefix): json.loads(row["value"])
+                    for row in db.execute("SELECT key, value FROM settings WHERE key GLOB ?", (prefix + "*",))}
 
     def review_dir(self, key):
         return self.home / "reviews" / slug(key)

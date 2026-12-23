@@ -8,19 +8,19 @@ import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from agent_manager import cleanup
-from agent_manager.android_worktrees import (AndroidWorktrees, Checkout, ProcessDirectory, SIZES, SNAPSHOT,
-                                             directory_identity)
+from agent_manager.android_worktrees import (AndroidWorktrees, Checkout, ProcessDirectory, REFRESH, SIZES,
+                                             SNAPSHOT, directory_identity)
 from agent_manager.codex import Codex
 from agent_manager.engine import Engine
 from agent_manager.inbox import ANDROID_SLOT, Inbox, QUICK_CAPACITY, QUICK_POOL
-from agent_manager.inbox_store import Tasks
+from agent_manager.inbox_store import Tasks, linked_prs
 from agent_manager.local_checkout import ANDROID, MINT, LocalCheckout
 from agent_manager.orbit import Orbit, session_url
 from agent_manager.providers import CodeReview, Error, GitHub as GitHubProvider, pr_url
@@ -179,9 +179,11 @@ class InboxTest(unittest.TestCase):
         reviews = self.tasks.rows()
         self.assertEqual([task["pr_key"] for task in reviews], [NEWER, REVIEW])
         self.assertFalse(self.gh.requests)
+        self.assertFalse(self.build("mine"))  # A PR alone isn't a session.
+        chat = self.tasks.create("quick", prompt="Discussion")
+        self.tasks.patch(chat, pr_key=MINE)
         row, = self.build("mine")
-        self.assertEqual(table_values(row, "mine", datetime.now(timezone.utc)),
-                         ("No session", "My PR", "📝 android#42", "—", "My Android draft"))
+        self.assertEqual(table_values(row, "mine", datetime.now(timezone.utc))[2], "📝 android#42")
         self.assertTrue(match_entry(row, "42 android @billfinn"))
         self.assertEqual([entry.key for entry in self.build("assigned")], [NEWER, REVIEW])
         for review in reviews:
@@ -203,7 +205,7 @@ class InboxTest(unittest.TestCase):
             self.assertEqual(self.tmux.attached[-1], pane)
         self.assertFalse(self.mint.queries)
 
-    def test_link_prefer_editable_waiting_and_archive_individual_chats(self):
+    def test_each_chat_has_its_own_row_waiting_state_and_archive(self):
         self.add_pr("mine", MINE, pr("My Android", "bill/branch", ANDROID))
         self.add_pr("mine", MINT_PR, pr("Mint", "bill/mint", MINT))
         android = self.tasks.create("android", prompt="Fix a test")
@@ -214,16 +216,120 @@ class InboxTest(unittest.TestCase):
         self.tmux.states[other] = "waiting"
         self.inbox.discover()
         entries = self.build()
-        self.assertEqual([entry.key for entry in entries], [MINE, MINT_PR])
-        self.assertTrue(entries[0].waiting)
-        self.assertEqual([chat.key for chat in entries[0].chats], [android, other])
+        self.assertEqual([entry.identity for entry in entries], [other, android])
+        self.assertEqual([entry.waiting for entry in entries], [True, False])
+        self.assertTrue(all(entry.key == MINE for entry in entries))
         self.tasks.archive(android)
         self.assertEqual(self.build("mine")[0].chat.key, other)
         self.tasks.archive(other)
-        self.assertIsNone(next(row.chat for row in self.build() if row.key == MINE))
-        self.assertEqual(len(self.build("archived")[0].chats), 2)
+        self.assertFalse(self.build())
+        self.assertEqual({entry.identity for entry in self.build("archived")}, {android, other})
         self.tasks.archive(android, False)
         self.assertEqual(self.build("mine")[0].chat.key, android)
+
+    def test_relink_merged_android_keeps_workspace_and_beats_stale_pr_cleanup(self):
+        home = self.store.home.parent
+        _, root = android_clone(home)
+        self.inbox.checkout = LocalCheckout(self.store, home)
+        self.inbox.engine = self.scanner({})
+        key = self.inbox.new_android("Keep working on this")
+        self.inbox.work(key)
+        thread = str(uuid.uuid4())
+        original = self.tasks.patch(key, pr_key=MINE, thread=thread)
+        cwd = Path(original["cwd"])
+        git(cwd, "branch", "-m", "bill/pr-42-original")
+        notes = cwd / "notes.txt"
+        notes.write_text("ongoing work\n")
+        merged = dict(pr("Old PR", "bill/pr-42-original", ANDROID), state="merged",
+                      merged_at="2025-01-01T00:00:00Z")
+        self.add_pr("mine", MINE, merged)
+        self.add_pr("mine", NEWER, pr("Follow-up", "bill/follow-up", ANDROID))
+        duplicate = self.tasks.create("edit", pr=NEWER, title="Automatically warmed", automatic=True)
+        self.tasks.patch(duplicate, phase="live")
+        self.tmux.panes[duplicate] = False
+        self.tmux.states[duplicate] = "waiting"
+        archived, = self.build("archived")
+        self.assertEqual(archived.chat.key, key)
+
+        scanner = AndroidWorktrees(self.inbox)
+        tree = next(tree for tree in scanner.checkouts(root, False) if tree.path == cwd.resolve())
+        old_snapshot = replace(tree, key=MINE, pr=merged)
+        self.assertTrue(scanner.enqueue_removal(old_snapshot, cwd.stat()))
+        with self.assertRaisesRegex(Error, "Clear the worktree removal request"):
+            self.inbox.relink_pr(key, MINE, NEWER)
+        self.assertTrue(scanner.cancel_removal(tree.path))
+
+        win = Mock()
+        win.getmaxyx.return_value = (24, 120)
+        with (patch("agent_manager.tui.curses.curs_set"),
+              patch("agent_manager.tui.curses.set_escdelay"),
+              patch("agent_manager.tui.curses.wrapper", side_effect=lambda loop: loop(win)),
+              patch("agent_manager.tui.press", side_effect=[(ord(c), c) for c in "gapq"]),
+              patch("agent_manager.tui.compose", return_value=pr_url(NEWER))):
+            ui(self.store, self.workspace, self.tmux, self.inbox.engine, None, tasks=self.tasks, inbox=self.inbox)
+        self.stop.clear()
+        self.assertFalse(self.build("archived"))
+        sessions = self.build()
+        self.assertEqual({entry.identity for entry in sessions}, {key, duplicate})
+        session = next(entry for entry in sessions if entry.identity == key)
+        self.assertEqual(list(session.prs), [NEWER, MINE])
+        self.assertEqual((session.chat.data["thread"], session.chat.data["cwd"]), (thread, str(cwd)))
+        self.assertEqual(git(cwd, "branch", "--show-current").strip(), "bill/pr-42-original")
+        self.assertEqual(notes.read_text(), "ongoing work\n")
+        self.assertEqual(self.tmux.pr_links[key], NEWER)
+        self.assertFalse(self.tmux.closed)
+        self.assertEqual(len(self.tmux.started), 1)
+
+        with self.assertRaisesRegex(Error, "worktree's PR changed"):
+            scanner.remove(old_snapshot)
+        self.inbox.change_links(session.chat.data, [NEWER, MINE], "primary", MINE)
+        with self.assertRaisesRegex(Error, "not been confirmed merged"):
+            scanner.remove(old_snapshot)
+        self.assertEqual(notes.read_text(), "ongoing work\n")
+        self.inbox.change_links(session.chat.data, [MINE, NEWER], "primary", NEWER)
+        with patch.object(scanner, "pull", return_value=dict(self.gh.metadata[NEWER], key=NEWER)) as lookup:
+            checkout = next(tree for tree in scanner.discover() if tree.path == cwd.resolve())
+        lookup.assert_called_once_with(44)
+        self.assertEqual(checkout.key, NEWER)
+
+    def test_manual_android_attachment_overrides_branch_pr_without_moving_worktree(self):
+        home = self.store.home.parent
+        _, root = android_clone(home)
+        self.inbox.checkout = LocalCheckout(self.store, home)
+        self.inbox.engine = self.scanner({})
+        key = self.inbox.new_android("Continue in this worktree")
+        self.inbox.work(key)
+        original = self.tasks.patch(key, thread=str(uuid.uuid4()))
+        cwd = Path(original["cwd"])
+        original_branch = "bill/pr-42-original"
+        git(cwd, "branch", "-m", original_branch)
+        notes = cwd / "notes.txt"
+        notes.write_text("ongoing work\n")
+        self.gh.metadata[NEWER] = pr("New Android PR", "bill/different-branch", ANDROID)
+        with self.assertRaisesRegex(Error, "Choose a PR in stripe-internal/android"):
+            self.inbox.relink_pr(key, None, MINT_PR)
+
+        scanner = AndroidWorktrees(self.inbox)
+        tree = next(tree for tree in scanner.checkouts(root, False) if tree.path == cwd.resolve())
+        self.assertTrue(scanner.enqueue_removal(tree, cwd.stat()))
+        with self.assertRaisesRegex(Error, "Clear the worktree removal request"):
+            self.inbox.relink_pr(key, None, NEWER)
+        self.assertIsNone(self.tasks.get(key)["pr_key"])
+        self.assertTrue(scanner.cancel_removal(tree.path))
+        self.store.take(REFRESH)
+
+        self.inbox.relink_pr(key, None, NEWER)
+        attached = self.tasks.get(key)
+        self.assertEqual((attached["pr_key"], attached["thread"], attached["cwd"]),
+                         (NEWER, original["thread"], str(cwd)))
+        self.assertEqual(git(cwd, "branch", "--show-current").strip(), original_branch)
+        self.assertEqual(notes.read_text(), "ongoing work\n")
+        self.assertEqual(self.tmux.pr_links[key], NEWER)
+        self.assertTrue(self.store.setting(REFRESH))
+        with patch.object(scanner, "pull", return_value=dict(self.gh.metadata[NEWER], key=NEWER)) as lookup:
+            checkout = next(tree for tree in scanner.discover() if tree.path == cwd.resolve())
+        lookup.assert_called_once_with(44)
+        self.assertEqual(checkout.key, NEWER)
 
     def test_first_android_pr_refresh_links_renamed_branch_before_listed(self):
         home = self.store.home.parent
@@ -430,6 +536,106 @@ class InboxTest(unittest.TestCase):
             ui(self.store, self.workspace, self.tmux, self.engine, None, tasks=self.tasks, inbox=self.inbox)
         self.assertEqual(refresh.call_count, 2)
 
+    def test_star_toggles_pin_above_waiting_and_keeps_selection(self):
+        key = self.tasks.create("quick", prompt="Older chat")
+        waiting = self.tasks.create("quick", prompt="Needs attention")
+        self.tasks.patch(waiting, status="Waiting")
+        win = Mock()
+        win.getmaxyx.return_value = (24, 80)
+        screen = {}
+        win.erase.side_effect = screen.clear
+        win.addstr.side_effect = lambda y, _x, text, style: screen.update({y: (text, style)})
+
+        def keys():
+            self.assertIn("Needs attention", screen[3][0])
+            yield "j"
+            yield "*"
+            self.assertIn("* Older chat", screen[3][0])
+            self.assertTrue(screen[3][1])
+            self.assertIn("* unpin", screen[22][0])
+            self.assertIn("x/c archive", screen[22][0])
+            self.assertIn(key, Store(self.store.home).session_pins())
+            self.assertEqual(self.build("quick")[0].key, key)
+            yield "*"
+            self.assertIn("Needs attention", screen[3][0])
+            self.assertIn("Older chat", screen[4][0])
+            self.assertNotIn("* Older chat", screen[4][0])
+            self.assertTrue(screen[4][1])
+            yield "q"
+
+        win.get_wch.side_effect = keys()
+        with (patch("agent_manager.tui.curses.curs_set"),
+              patch("agent_manager.tui.curses.set_escdelay"),
+              patch("agent_manager.tui.curses.wrapper", side_effect=lambda loop: loop(win))):
+            ui(self.store, self.workspace, self.tmux, self.engine, None, tasks=self.tasks, inbox=self.inbox)
+        self.assertFalse(self.store.session_pins())
+
+    def test_newest_pin_leads_even_when_sessions_share_a_pr(self):
+        self.add_pr("assigned", REVIEW, pr("Older", "reviewer/older", MINT, "reviewer"), assigned_at=55)
+        self.add_pr("assigned", NEWER, pr("Newer", "reviewer/newer", ANDROID, "reviewer"), assigned_at=66)
+        review = self.tasks.create("review", pr=REVIEW, title="Review chat")
+        newer = self.tasks.create("review", pr=NEWER, title="Newer chat")
+        quick = self.tasks.create("quick", prompt="Linked chat")
+        self.tasks.patch(review, pr_relinked_at=100)
+        with patch("agent_manager.store.time.time", side_effect=[1, 2]):
+            self.store.set_session_pinned(newer, True)
+            self.store.set_session_pinned(quick, True)
+        self.tasks.patch(quick, pr_key=REVIEW)
+        first, second, third = self.build("assigned")
+        self.assertEqual([first.identity, second.identity, third.identity], [quick, newer, review])
+        self.assertEqual(table_values(first, "assigned", datetime.now(timezone.utc))[-1], "* Linked chat")
+        self.store.set_session_pinned(quick, False)
+        first, *others = self.build("assigned")
+        self.assertEqual(first.identity, newer)
+        self.assertTrue(all(not row.pinned_at for row in others))
+
+    def test_archive_moves_row_while_database_writer_and_pane_poll_are_blocked(self):
+        self.tasks.create("quick", prompt="Keep this chat")
+        key = self.tasks.create("android", prompt="Archive this workspace")
+        polling, release = threading.Event(), threading.Event()
+        win = Mock()
+        win.getmaxyx.return_value = (24, 120)
+        screen = {}
+        win.erase.side_effect = screen.clear
+        win.addstr.side_effect = lambda y, _x, text, _style: screen.update({y: text})
+
+        def slow_panes():
+            polling.set()
+            if not release.wait(5):
+                raise AssertionError("The TUI waited for the pane poll")
+            return {}
+
+        def keys():
+            self.assertTrue(polling.wait(2))
+            yield ord("x"), "x"
+            self.assertIsNone(self.tasks.get(key).get("archived_at"))
+            self.assertNotIn("Archive this workspace", "\n".join(screen.values()))
+            self.assertIn("Keep this chat", "\n".join(screen.values()))
+            yield ord("g"), "g"
+            yield ord("a"), "a"
+            self.assertIn("Archive this workspace", "\n".join(screen.values()))
+            self.assertIsNone(self.tasks.get(key).get("archived_at"))
+            yield ord("q"), "q"
+
+        with self.store.connect() as writer:
+            writer.execute("BEGIN IMMEDIATE")
+
+            def run_ui(loop):
+                try:
+                    loop(win)
+                finally:
+                    writer.rollback()
+                    release.set()
+
+            with (patch.object(self.tmux, "sessions", side_effect=slow_panes),
+                  patch("agent_manager.tui.curses.curs_set"),
+                  patch("agent_manager.tui.curses.set_escdelay"),
+                  patch("agent_manager.tui.curses.wrapper", side_effect=run_ui),
+                  patch("agent_manager.tui.press", side_effect=keys())):
+                ui(self.store, self.workspace, self.tmux, self.engine, None, tasks=self.tasks, inbox=self.inbox)
+        self.assertIsNotNone(self.tasks.get(key).get("archived_at"))
+        self.assertFalse(self.tmux.closed)
+
     def test_authored_scan_links_quick_chat_from_history_before_warming_an_edit(self):
         merely_mentioned = self.inbox.new_quick()
         created = self.inbox.new_quick()
@@ -493,8 +699,9 @@ class InboxTest(unittest.TestCase):
         win.getmaxyx.return_value = (24, 120)
 
         def keys():
-            # The first redraw selects the originating Quick chat. Linking it
-            # changes its row key while another chat moves to the top.
+            # Select the originating Quick chat before the first activity sample.
+            # Linking it changes its row key while another chat moves to the top.
+            yield ord("j"), "j"
             self.assertTrue(engine.scan("mine"))
             self.tmux.states = {other_created: "waiting"}
             yield None, None
@@ -542,6 +749,79 @@ class InboxTest(unittest.TestCase):
             with self.subTest(pr=key):
                 self.assertFalse(self.tasks.link_pr(quick, key))
         self.assertIsNone(self.tasks.get(quick)["pr_key"])
+
+    def test_p_attaches_a_pr_and_keeps_the_quick_chat_selected(self):
+        self.add_pr("mine", MINT_PR, pr("Mint PR", "bill/mint", MINT))
+        edit = self.tasks.create("minion", prompt="Mint discussion")
+        self.tasks.patch(edit, pr_key=MINT_PR)
+        key = self.inbox.new_quick()
+        original = self.tasks.patch(key, title="Quick discussion", thread=str(uuid.uuid4()))
+        win = Mock()
+        win.getmaxyx.return_value = (24, 120)
+        screen = {}
+        win.erase.side_effect = screen.clear
+        win.addstr.side_effect = lambda y, _x, text, style: screen.update({y: (text, style)})
+        committed, release = threading.Event(), threading.Event()
+        set_pr = self.tmux.set_pr
+
+        def slow_shortcut(pane, target):
+            set_pr(pane, target)
+            committed.set()
+            if not release.wait(5):
+                raise AssertionError("The inbox did not redraw while tmux was busy")
+
+        def keys():
+            self.assertIn("p attach PR", screen[23][0])
+            yield ord("p"), "p"
+            self.assertTrue(committed.wait(2))
+            yield None, None
+            self.assertTrue(any("Quick discussion" in text and "mint#45" in text and style for text, style in screen.values()))
+            release.set()
+            yield ord("v"), "v"
+            yield ord("q"), "q"
+
+        def run_ui(loop):
+            try:
+                loop(win)
+            finally:
+                release.set()
+
+        with (patch("agent_manager.tui.curses.curs_set"),
+              patch("agent_manager.tui.curses.set_escdelay"),
+              patch("agent_manager.tui.curses.wrapper", side_effect=run_ui),
+              patch("agent_manager.tui.press", side_effect=keys()),
+              patch("agent_manager.tui.compose", return_value=pr_url(MINT_PR)) as composer,
+              patch("agent_manager.tui.open_url") as browser,
+              patch.object(self.tmux, "set_pr", side_effect=slow_shortcut)):
+            ui(self.store, self.workspace, self.tmux, self.engine, None, tasks=self.tasks, inbox=self.inbox)
+        composer.assert_called_once_with(win, "PR link", submit="attach PR")
+        browser.assert_called_once_with(pr_url(MINT_PR))
+        self.assertEqual(self.tmux.pr_links, {key: MINT_PR})
+        self.assertEqual(len(self.tmux.started), 1)
+        attached = self.tasks.get(key)
+        self.assertEqual((attached["pr_key"], attached["thread"], attached["cwd"]),
+                         (MINT_PR, original["thread"], original["cwd"]))
+        self.assertIn(pr_url(MINT_PR), self.inbox.scope(attached))
+        self.assertEqual({entry.identity for entry in self.build("mine")}, {edit, key})
+
+    def test_manual_quick_attachment_adds_an_unseen_pr_without_replacing_its_review(self):
+        key = self.tasks.create("quick", prompt="Discuss this change")
+        target = pr("Review subject", "reviewer/change", MINT, "reviewer")
+        self.gh.metadata[REVIEW] = dict(target, state="closed")
+        with self.assertRaisesRegex(Error, "Choose an open PR"):
+            self.inbox.relink_pr(key, None, REVIEW)
+        self.assertIsNone(self.tasks.get(key)["pr_key"])
+
+        self.gh.metadata[REVIEW] = target
+        self.inbox.relink_pr(key, None, REVIEW)
+        with self.assertRaisesRegex(Error, "PR link changed"):
+            self.inbox.relink_pr(key, None, MINT_PR)
+        quick, = self.build("quick")
+        self.assertEqual((quick.key, quick.pr["title"], quick.chat.key), (REVIEW, target["title"], key))
+
+        self.add_pr("assigned", REVIEW, target, assigned_at=55)
+        self.inbox.discover()
+        self.assertEqual({row.chat.kind for row in self.build("assigned")}, {"quick", "review"})
 
     def test_quick_claims_warm_pane_and_resumes_exact_thread_after_exit(self):
         self.fill_pool()
@@ -1025,6 +1305,32 @@ class InboxTest(unittest.TestCase):
             self.assertTrue(open_chat(None, entry.chat, self.tasks, self.inbox, self.engine, None))
         browser.assert_called_once_with(session_url(ident))
 
+    def test_p_attaches_mint_pr_to_existing_minion(self):
+        key = self.tasks.create("minion", prompt="Fix Mint")
+        ident = str(uuid.uuid4())
+        url = session_url(ident)
+        self.tasks.patch(key, orbit_id=ident, url=url, branch="bill/working-branch", phase="remote")
+        self.gh.metadata[MINT_PR] = pr("Mint PR", "bill/pr-branch", MINT)
+        with self.assertRaisesRegex(Error, "Choose a PR in stripe-internal/mint"):
+            self.inbox.relink_pr(key, None, MINE)
+
+        win = Mock()
+        win.getmaxyx.return_value = (24, 120)
+        with (patch("agent_manager.tui.curses.curs_set"),
+              patch("agent_manager.tui.curses.set_escdelay"),
+              patch("agent_manager.tui.curses.wrapper", side_effect=lambda loop: loop(win)),
+              patch("agent_manager.tui.press", side_effect=[(ord(c), c) for c in "pq"]),
+              patch("agent_manager.tui.compose", return_value=pr_url(MINT_PR)) as composer):
+            ui(self.store, self.workspace, self.tmux, self.engine, None, tasks=self.tasks, inbox=self.inbox)
+        composer.assert_called_once_with(win, "PR link", submit="attach PR")
+        self.assertEqual(self.gh.requests, [MINT_PR])
+        entry, = self.build()
+        self.assertEqual((entry.key, entry.chat.key, entry.chat.data["orbit_id"], entry.chat.data["branch"]),
+                         (MINT_PR, key, ident, "bill/working-branch"))
+        with patch("agent_manager.tui.open_url") as browser:
+            self.assertTrue(open_chat(None, entry.chat, self.tasks, self.inbox, self.engine, None))
+        browser.assert_called_once_with(url)
+
     def test_orbit_reconciles_lost_launch_response_without_resubmitting(self):
         key = self.tasks.create("minion", prompt="Fix Mint")
         ident = str(uuid.uuid4())
@@ -1048,28 +1354,116 @@ class InboxTest(unittest.TestCase):
         self.assertEqual(row["status"], "Waiting")
         self.assertEqual(row["chat_at"], session["modified"])
 
-    def test_authored_mint_reuses_a_devbox_and_does_not_check_github_while_polling(self):
+    def test_authored_mint_uses_only_orbit_and_keeps_old_automatic_threads_dormant(self):
         self.gh.metadata[MINT_PR] = pr("Mint", "bill/mint", MINT, base=HEAD, body="")
         self.inbox.engine = self.scanner({MINT_PR: "Mint"})
-        self.mint.known["existing"] = dict(name="existing", user="billfinn", status="running", host="example",
-                                          current_working_copies=[dict(org="stripe-internal", repo="mint",
-                                                                      branch="bill/mint")])
+        self.assertTrue(self.inbox.engine.scan("mine"))
+        self.assertFalse(self.tasks.rows())
+        self.assertFalse(self.build())
+        self.assertIsNone(self.store.one(MINT_PR)["scan_error"])
+        with self.assertRaisesRegex(Error, "Orbit"):
+            self.tasks.create("edit", pr=MINT_PR, title="Mint")
+        old = self.tasks.create("edit", pr=MINE, title="Old edit", automatic=True)
+        self.tasks.patch(old, pr_key=MINT_PR, phase="remote", wake=True, thread="saved")
+        self.inbox.work(old)
+        self.assertEqual(self.tasks.get(old)["thread"], "saved")
+        self.assertFalse(self.tasks.rows())
+        self.assertFalse(self.tasks.has_pr_session(MINT_PR))
         minion = self.tasks.create("minion", prompt="Make the change")
         self.tasks.patch(minion, branch="bill/mint", head_repo=MINT, box_name="existing", status="Ready")
-        self.assertTrue(self.inbox.engine.scan("mine"))
         self.inbox.discover()
         entry, = self.build("mine")
-        self.assertEqual([chat.kind for chat in entry.chats], ["edit", "minion"])
-        self.assertEqual(entry.chats[1].key, minion)
-        key = entry.chat.key
-        self.gh.requests.clear()
-        self.inbox.work(key)
-        self.inbox.work(key)
-        start, poll = self.mint.queries
-        self.assertEqual([call[1] for call in (start, poll)], ["start", "status"])
-        self.assertEqual(start[3]["head"], HEAD)
-        self.assertEqual(self.gh.requests, [MINT_PR])
+        self.assertEqual(entry.identity, minion)
         self.assertFalse(self.mint.created)
+        self.assertFalse(self.mint.queries)
+
+    def test_orbit_stack_picker_and_manual_unlink_survive_refresh(self):
+        self.add_pr("mine", REVIEW, pr("First change", "bill/first", MINT))
+        self.add_pr("mine", MINT_PR, pr("Second change", "bill/second", MINT))
+        ident = str(uuid.uuid4())
+        key = self.tasks.create("minion", prompt="One Orbit session")
+        self.tasks.patch(key, orbit_id=ident, url=session_url(ident), phase="remote", pr_key=REVIEW)
+        state = dict(status="SESSION_STATUS_IDLE", properties=[
+            dict(pullRequest=dict(origin="git.corp.stripe.com", org="stripe-internal", repo="mint", number=n))
+            for n in ["43", "45", "45"]])
+        with patch.object(self.inbox.orbit, "state", return_value=state):
+            self.inbox.work(key)
+            entry, = self.build()
+            self.assertEqual(list(entry.prs), [REVIEW, MINT_PR])
+            self.assertTrue(match_entry(entry, "45 second"))
+            self.assertIn("+1", table_values(entry, "sessions", datetime.now(timezone.utc))[2])
+            win = Mock()
+            win.getmaxyx.return_value = (24, 100)
+            # Enter opens Orbit. Cancel the first v picker, then view the second PR.
+            win.get_wch.side_effect = iter("\nv\x1bvj\noq")
+            with (patch("agent_manager.tui.curses.curs_set"),
+                  patch("agent_manager.tui.curses.set_escdelay"),
+                  patch("agent_manager.tui.curses.wrapper", side_effect=lambda loop: loop(win)),
+                  patch("agent_manager.tui.open_url") as browser):
+                ui(self.store, self.workspace, self.tmux, self.engine, None, tasks=self.tasks, inbox=self.inbox)
+            self.assertEqual([c.args[0] for c in browser.call_args_list],
+                             [session_url(ident), pr_url(MINT_PR), session_url(ident)])
+            self.stop.clear()
+            self.store.update(REVIEW, pr=dict(self.gh.metadata[REVIEW], state="merged"))
+            self.assertEqual(self.build()[0].identity, key)
+            self.inbox.change_links(entry.chat.data, list(entry.prs), "remove", REVIEW)
+            self.inbox.work(key)
+            self.assertEqual(list(self.build()[0].prs), [MINT_PR])
+            self.inbox.change_links(self.tasks.get(key), [MINT_PR], "remove", MINT_PR)
+            self.inbox.work(key)
+            self.inbox.discover()
+            self.assertFalse(self.build()[0].prs)
+            self.assertFalse(self.tmux.pr_links)
+
+    def test_multiple_pr_links_cycle_primary_and_clear_tmux_without_changing_chat(self):
+        key = self.inbox.new_quick()
+        for target in (MINE, NEWER):
+            self.gh.metadata[target] = pr("Authored", "bill/pr", ANDROID)
+            self.inbox.relink_pr(key, self.tasks.get(key)["pr_key"], target)
+        self.assertEqual(linked_prs(Tasks(self.store).get(key)), [MINE, NEWER])
+        self.assertEqual(self.tmux.pr_links[key], MINE)
+        self.assertEqual(len(self.build("mine")), 1)
+        self.assertIn(pr_url(MINE), self.inbox.scope(self.tasks.get(key)))
+        self.inbox.change_links(self.tasks.get(key), [MINE, NEWER], "primary", NEWER)
+        self.assertEqual(self.tmux.pr_links[key], NEWER)
+        self.assertEqual(list(self.build()[0].prs), [NEWER, MINE])
+        with self.assertRaisesRegex(Error, "links changed"):
+            self.inbox.change_links(self.tasks.get(key), [MINE, NEWER], "remove", MINE)
+        self.inbox.change_links(self.tasks.get(key), [NEWER, MINE], "remove", NEWER)
+        self.assertEqual(self.tmux.pr_links[key], MINE)
+        self.inbox.change_links(self.tasks.get(key), [MINE], "remove", MINE)
+        self.assertIsNone(self.tmux.pr_links[key])
+        self.assertFalse(self.tasks.link_pr(key, MINE))
+        self.assertFalse(self.build()[0].prs)
+        self.assertEqual(self.build()[0].identity, key)
+        self.assertEqual(len(self.tmux.started), 1)
+
+    def test_legacy_chat_can_change_primary_and_drop_all_links(self):
+        key = "session-" + uuid.uuid4().hex
+        self.store.add_session(key, "Old chat", self.store.home, None)
+        self.tmux.panes[key] = False
+        for target in (MINE, REVIEW):
+            self.gh.metadata[target] = pr("Subject", "bill/topic", target.split("#")[0])
+            row, = self.build()
+            self.inbox.change_links(row.chat.data, list(row.prs), "add", target, legacy=True)
+        self.assertEqual(self.store.legacy_primary(key), MINE)
+        for target in (MINE, REVIEW):
+            row, = self.build()
+            self.assertEqual(row.identity, key)
+            self.assertEqual(self.tmux.pr_links[key], target)
+            self.inbox.change_links(row.chat.data, list(row.prs), "remove", target, legacy=True)
+        self.assertIsNone(self.store.legacy_primary(key))
+        self.assertIsNone(self.tmux.pr_links[key])
+        self.assertFalse(self.build()[0].prs)
+
+    def test_detecting_another_quick_pr_keeps_primary_and_honors_manual_unlink(self):
+        key = self.inbox.new_quick()
+        self.assertTrue(self.tasks.link_pr(key, MINE))
+        self.assertTrue(self.tasks.link_pr(key, NEWER))
+        self.assertEqual(list(self.build()[0].prs), [MINE, NEWER])
+        self.inbox.change_links(self.tasks.get(key), [MINE, NEWER], "remove", NEWER)
+        self.assertFalse(self.tasks.link_pr(key, NEWER))
+        self.assertEqual(list(self.build()[0].prs), [MINE])
 
 
 class PRStateTest(unittest.TestCase):

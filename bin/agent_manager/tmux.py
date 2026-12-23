@@ -223,10 +223,12 @@ class Tmux:
     def set_pr(self, key, pr):
         if not self.has(key):
             return  # A saved chat will get the PR environment when it resumes.
-        result = self.call("set-environment", "-t", "=" + self.name(key), "AGENT_MANAGER_PR", pr_key(pr))
+        args = ["AGENT_MANAGER_PR", pr_key(pr)] if pr else ["-u", "AGENT_MANAGER_PR"]
+        result = self.call("set-environment", "-t", "=" + self.name(key), *args)
         if result.returncode:
             raise Error("tmux: " + result.stderr.strip())
-        self.bind_pr_keys()
+        if pr:
+            self.bind_pr_keys()
 
     def bind_pr_keys(self):
         script = Path(__file__).resolve().parent.parent / "agent-manager"
